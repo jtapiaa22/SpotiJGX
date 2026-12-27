@@ -44,6 +44,9 @@ if (Test-Path $defender) {
     # Si Defender lo marca, a quien lo descargue también: no se publica.
     Invoke-Step 'Análisis de Windows Defender' { & $defender -Scan -ScanType 3 -File $setup -DisableRemediation }
 }
+# La app compara esta suma antes de instalar una actualización.
+$sum = "$setup.sha256"
+Set-Content $sum ("{0}  SpotyJGX-Setup.exe" -f (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()) -Encoding ascii
 Write-Host ("Listo: {0} ({1:N1} MB)" -f $setup, ((Get-Item $setup).Length / 1MB))
 
 if ($Publish) {
@@ -51,7 +54,7 @@ if ($Publish) {
     $env:GH_TOKEN = $token
     try {
         Invoke-Step "Publicar $tag" {
-            gh release create $tag $setup --repo jtapiaa22/SpotiJGX --target (git rev-parse HEAD) --title "SpotyJGX $version" --notes $Notes
+            gh release create $tag $setup $sum --repo jtapiaa22/SpotiJGX --target (git rev-parse HEAD) --title "SpotyJGX $version" --notes $Notes
         }
     } finally { Remove-Item Env:GH_TOKEN }
 }
