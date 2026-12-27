@@ -175,6 +175,8 @@ pub enum Event {
     Position(Position),
     Queue(Vec<QueueEntry>),
     Error(String),
+    /// Spotify no aceptó la vinculación; solo se sabe por el registro del motor.
+    LoginRejected,
 }
 
 /// Traduce un mensaje del WebSocket. Los tipos desconocidos se ignoran.
@@ -393,7 +395,8 @@ fn run_once(shared: &Arc<Shared>, job: &Job) -> Status {
         .arg(&data)
         .arg("--cache-dir")
         .arg(&cache)
-        .args(["--cache-size", "1024", "--ws", "127.0.0.1:0"])
+        // Con `-v` el registro incluye el motivo cuando falla la vinculación.
+        .args(["--cache-size", "1024", "--ws", "127.0.0.1:0", "-v"])
         .args(["--initial-volume", &options.volume.min(100).to_string()])
         .args(["--volume-normalization", if options.normalize { "normal" } else { "off" }])
         .stdin(Stdio::null())
@@ -448,6 +451,9 @@ fn collect_log(shared: &Arc<Shared>, pipe: impl Read + Send + 'static) -> std::t
     let shared = shared.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if line.contains("login failed: make sure the API key is valid") {
+                (shared.emit)(Event::LoginRejected);
+            }
             let mut log = shared.log.lock().unwrap();
             if log.len() == 40 {
                 log.pop_front();

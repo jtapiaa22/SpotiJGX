@@ -537,11 +537,18 @@ impl Controller {
     }
 
     fn engine_unavailable(&self) {
+        let mut state = EngineState::Starting;
         self.app(|_, app| {
+            state = app.get_engine_state();
             app.set_expanded(false);
             app.set_page(Page::Setup);
         });
-        self.notify("El motor de audio todavía no está listo.");
+        self.notify(match state {
+            EngineState::WaitingPair => "Falta vincular tu cuenta: abrí Spotify y elegí este dispositivo.",
+            EngineState::NeedsKey => "Falta cargar la key de Soloist.",
+            EngineState::Starting => "El motor de audio está iniciando. Probá en unos segundos.",
+            _ => "El motor de audio no está disponible. Mirá el detalle en Ajustes.",
+        });
     }
 
     fn play_row(&self, index: usize) {
@@ -716,6 +723,11 @@ impl Controller {
                 self.tick();
             }
             Event::Queue(upcoming) => self.queue.set(upcoming.into_iter().map(queue_item).collect()),
+            Event::LoginRejected => {
+                let message = "Spotify rechazó la key de Soloist. Generá una nueva con la misma cuenta Premium y cargala con \"Cambiar key\".";
+                self.app(|_, app| app.set_engine_message(message.into()));
+                self.notify("Spotify rechazó la key de Soloist.");
+            }
             Event::Error(message) => self.notify(&format!("Motor: {message}")),
         }
     }

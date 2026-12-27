@@ -102,7 +102,9 @@ export component SetupPage inherits ScrollView {
         Step {
             title: "Vincular tu cuenta";
             done: App.engine-state == EngineState.ready;
+            problem: App.engine-state == EngineState.waiting-pair && App.engine-message != "";
             detail: App.engine-state == EngineState.ready ? "Vinculado como \"" + App.device-name + "\"."
+                : self.problem ? App.engine-message
                 : "Abrí Spotify en el celular o en esta PC, en la misma red. Tocá el ícono de dispositivos y elegí \"" + App.device-name + "\". Si Windows pregunta por el firewall, permití redes privadas.";
         }
         Step {
