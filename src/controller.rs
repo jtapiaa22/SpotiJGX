@@ -4,7 +4,9 @@ use crate::api::{self, Api, Error, Item, Kind, View};
 use crate::config::{self, Config};
 use crate::engine::{Engine, Entity, Event, LaunchOptions, Options, Position, QueueEntry, Status};
 use crate::images::{Images, Key, Style};
+use crate::lyrics::{self, Lyrics, Song};
 use crate::rows::Rows;
+use crate::shell::{self, Action, Shell};
 use crate::update::{self, Release};
 use crate::{App, EngineState, MainWindow, Page, Theme};
 use serde_json::{Value, json};
@@ -78,6 +80,10 @@ struct Cached {
 #[derive(Default)]
 struct Player {
     uri: String,
+    title: String,
+    artist: String,
+    artists: String,
+    album: String,
     cover: Option<String>,
     hero: Option<String>,
     position: Position,
@@ -91,6 +97,14 @@ impl Player {
     fn shows(&self, url: &str) -> bool {
         [&self.cover, &self.hero].iter().any(|own| own.as_deref() == Some(url))
     }
+}
+
+/// Letra del tema `uri`. Con `starts` vacío no está sincronizada.
+#[derive(Default)]
+struct Verses {
+    uri: String,
+    starts: Vec<f64>,
+    failed: bool,
 }
 
 pub struct Controller {
@@ -124,9 +138,14 @@ pub struct Controller {
     control_jobs: Sender<Job>,
     ticker: Timer,
     notice_timer: Timer,
+    verses: RefCell<Verses>,
+    verse_timer: Timer,
+    shell: Shell,
+    /// La ventana está cerrada y la app sigue junto al reloj.
+    hidden: Cell<bool>,
 }
 
-pub fn start(ui: &MainWindow, config: Config) -> Rc<Controller> {
+pub fn start(ui: &MainWindow, config: Config, instance: &str) -> Rc<Controller> {
     let api = Arc::new(Api::new(config.client_id.clone()));
     let generation = Arc::new(AtomicU64::new(0));
     let engine = Engine::start(launch_options(&config), |event| on_ui(|c| c.on_engine(event)));
@@ -157,6 +176,10 @@ pub fn start(ui: &MainWindow, config: Config) -> Rc<Controller> {
         config: RefCell::new(config),
         ticker: Timer::default(),
         notice_timer: Timer::default(),
+        verses: RefCell::default(),
+        verse_timer: Timer::default(),
+        shell: Shell::new(instance, |action| on_ui(move |c| c.on_action(action))),
+        hidden: Cell::new(false),
     });
     controller.bind(ui);
     CONTROLLER.with(|cell| cell.set(controller.clone()).ok());
@@ -310,6 +333,8 @@ impl Controller {
             app.set_exclusive(config.exclusive);
             app.set_normalize(config.normalize);
             app.set_light_mode(config.light_mode);
+            app.set_background(config.background);
+            app.set_lyrics_open(config.lyrics);
             app.set_version(update::VERSION.into());
             app.set_volume(f32::from(config.volume) / 100.0);
         }
@@ -361,6 +386,17 @@ impl Controller {
             c.app(|_, app| c.config.borrow_mut().light_mode = app.get_light_mode());
             c.config.borrow().save();
             c.notify("Se aplica la próxima vez que abras la app.")
+        });
+
+        on!(on_background_changed, |c| {
+            c.app(|_, app| c.config.borrow_mut().background = app.get_background());
+            c.config.borrow().save();
+        });
+        on!(on_toggle_lyrics, |c| c.toggle_lyrics());
+        on!(on_seek_line, |c, line| c.seek_line(line));
+        ui.window().on_close_requested(|| {
+            CONTROLLER.with(|cell| cell.get().map(|c| c.close_window()));
+            slint::CloseRequestResponse::HideWindow
         });
 
         if self.api.has_session() {
@@ -597,6 +633,173 @@ impl Controller {
         if key.style == Style::Cover && self.location.borrow().art.as_deref() == Some(&key.url) {
             let art = self.images.borrow_mut().get(&key.url, Style::Cover);
             self.app(|_, app| app.set_header_art(art.unwrap_or_default()));
+        }
+    }
+
+    // --- Ventana y Windows ---
+
+    fn on_action(&self, action: Action) {
+        let playing = self.player.borrow().playing;
+        match action {
+            Action::Show => {
+                self.hidden.set(false);
+                self.app(|ui, _| crate::window::bring_to_front(ui));
+                self.tick();
+                self.refresh_lyrics(false);
+            }
+            Action::PlayPause => self.play_pause(),
+            Action::Play if !playing => self.play_pause(),
+            Action::Pause if playing => self.play_pause(),
+            Action::Play | Action::Pause => {}
+            Action::Next => drop(self.command("skip_next", Value::Null)),
+            Action::Previous => drop(self.command("skip_prev", Value::Null)),
+            Action::Seek(ms) => self.seek_to(ms),
+            Action::Quit => drop(slint::quit_event_loop()),
+        }
+    }
+
+    /// La ventana se está cerrando: la app sigue junto al reloj o termina, según los ajustes.
+    fn close_window(&self) {
+        if !self.config.borrow().background {
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        self.hidden.set(true);
+        self.verse_timer.stop();
+        if !std::mem::replace(&mut self.config.borrow_mut().background_hint, true) {
+            self.shell.hint("SpotyJGX sigue abierta", "La música no se corta. Para cerrarla del todo, clic derecho en este ícono y Salir.");
+        }
+        self.config.borrow().save();
+    }
+
+    fn show_in_windows(&self) {
+        // Windows puede atender otros mensajes durante estas llamadas: no se deja nada prestado.
+        let (track, playing, position, duration) = {
+            let player = self.player.borrow();
+            let track = shell::Track {
+                title: player.title.clone(),
+                artist: player.artists.clone(),
+                album: player.album.clone(),
+                cover: player.cover.clone(),
+            };
+            (track, player.playing, player.position.at(now_ms()), player.duration_ms)
+        };
+        self.shell.set_track(track);
+        self.shell.set_playback(playing, position, duration);
+    }
+
+    // --- Letras ---
+
+    fn toggle_lyrics(&self) {
+        let open = {
+            let mut config = self.config.borrow_mut();
+            config.lyrics = !config.lyrics;
+            config.save();
+            config.lyrics
+        };
+        self.app(|_, app| app.set_lyrics_open(open));
+        self.refresh_lyrics(true);
+    }
+
+    /// Solo se busca la letra si se está viendo. `retry` repite una búsqueda que falló.
+    fn refresh_lyrics(&self, retry: bool) {
+        let mut expanded = false;
+        self.app(|_, app| expanded = app.get_expanded());
+        let (uri, song) = {
+            let player = self.player.borrow();
+            let song = Song {
+                title: player.title.clone(),
+                artist: player.artist.clone(),
+                album: player.album.clone(),
+                seconds: player.duration_ms / 1000.0,
+            };
+            (player.uri.clone(), song)
+        };
+        if !expanded || self.hidden.get() || !self.config.borrow().lyrics {
+            self.verse_timer.stop();
+            return;
+        }
+        {
+            let mut verses = self.verses.borrow_mut();
+            if verses.uri == uri && !(retry && verses.failed) {
+                drop(verses);
+                return self.sync_lyrics();
+            }
+            *verses = Verses { uri: uri.clone(), ..Verses::default() };
+        }
+        self.verse_timer.stop();
+        if !uri.starts_with("spotify:track:") {
+            return self.show_lyrics(Vec::new(), "Esto no tiene letra.");
+        }
+        self.show_lyrics(Vec::new(), "Buscando la letra…");
+        std::thread::spawn(move || {
+            let result = lyrics::find(&song);
+            on_ui(move |c| c.on_lyrics(&uri, result));
+        });
+    }
+
+    fn on_lyrics(&self, uri: &str, result: Result<Option<Lyrics>, String>) {
+        if self.verses.borrow().uri != uri {
+            return;
+        }
+        let (lines, note) = match result {
+            Ok(Some(Lyrics::Synced(lines))) => {
+                let (starts, lines) = lines.into_iter().unzip();
+                self.verses.borrow_mut().starts = starts;
+                (lines, "")
+            }
+            Ok(Some(Lyrics::Plain(lines))) => (lines, ""),
+            Ok(Some(Lyrics::Instrumental)) => (Vec::new(), "Es un tema instrumental."),
+            Ok(None) => (Vec::new(), "No encontramos la letra de este tema."),
+            Err(_) => {
+                self.verses.borrow_mut().failed = true;
+                (Vec::new(), "No se pudo buscar la letra. Cerrala y volvé a abrirla para reintentar.")
+            }
+        };
+        self.show_lyrics(lines, note);
+        self.sync_lyrics();
+    }
+
+    fn show_lyrics(&self, lines: Vec<String>, note: &str) {
+        let synced = !self.verses.borrow().starts.is_empty();
+        let lines: Vec<slint::SharedString> = lines.iter().map(|line| line.as_str().into()).collect();
+        self.app(|_, app| {
+            app.set_lyric_line(-1);
+            app.set_lyrics_synced(synced);
+            app.set_lyrics(slint::ModelRc::new(slint::VecModel::from(lines)));
+            app.set_lyrics_note(note.into());
+        });
+    }
+
+    /// Marca la línea que suena y se despierta recién cuando empieza la siguiente.
+    fn sync_lyrics(&self) {
+        /// La línea se enciende un instante antes, para que la animación termine a tiempo.
+        const LEAD: f64 = 180.0;
+        let (now, speed) = {
+            let player = self.player.borrow();
+            (player.position.at(now_ms()) + LEAD, if player.playing { player.position.speed } else { 0.0 })
+        };
+        let verses = self.verses.borrow();
+        if verses.starts.is_empty() || verses.uri != self.player.borrow().uri {
+            return;
+        }
+        let line = lyrics::line_at(&verses.starts, now);
+        self.app(|_, app| app.set_lyric_line(line));
+        match verses.starts.get((line + 1) as usize) {
+            Some(next) if speed > 0.0 => {
+                let wait = Duration::from_millis(((next - now) / speed).max(1.0) as u64 + 1);
+                self.verse_timer.start(TimerMode::SingleShot, wait, || {
+                    CONTROLLER.with(|cell| cell.get().map(|c| c.sync_lyrics()));
+                });
+            }
+            _ => self.verse_timer.stop(),
+        }
+    }
+
+    fn seek_line(&self, line: i32) {
+        let start = usize::try_from(line).ok().and_then(|line| self.verses.borrow().starts.get(line).copied());
+        if let Some(start) = start {
+            self.seek_to(start);
         }
     }
 
@@ -896,13 +1099,18 @@ impl Controller {
 
     fn seek(&self, value: f32) {
         let duration = self.player.borrow().duration_ms;
-        let target = (f64::from(value) * duration).round();
+        self.seek_to(f64::from(value) * duration);
+    }
+
+    fn seek_to(&self, ms: f64) {
+        let duration = self.player.borrow().duration_ms;
+        let target = ms.clamp(0.0, duration.max(0.0)).round();
         if duration > 0.0 && self.command("seek", json!({ "position_ms": target as u64 })) {
             let mut player = self.player.borrow_mut();
             player.position.position_ms = target;
             player.position.timestamp_ms = now_ms();
             drop(player);
-            self.tick();
+            self.on_position();
         }
     }
 
@@ -996,7 +1204,7 @@ impl Controller {
             Event::Options(options) => self.set_options(options),
             Event::Position(position) => {
                 self.player.borrow_mut().position = position;
-                self.tick();
+                self.on_position();
             }
             Event::Queue(upcoming) => self.queue.set(upcoming.into_iter().map(queue_item).collect()),
             Event::Expires(days) => {
@@ -1046,6 +1254,13 @@ impl Controller {
         };
         let creators = item.creators();
         let show = item.decorations.parent.as_ref().map(|p| p.entity.name().to_owned()).unwrap_or_default();
+        {
+            let mut player = self.player.borrow_mut();
+            player.title = track_title(item);
+            player.artist = item.decorations.creators.first().map(|c| c.entity.name().to_owned()).unwrap_or_default();
+            player.artists = if creators.is_empty() { show.clone() } else { creators.clone() };
+            player.album = show.clone();
+        }
         self.app(|_, app| {
             app.set_track_uri(item.uri.as_str().into());
             app.set_track_title(track_title(item).as_str().into());
@@ -1056,6 +1271,8 @@ impl Controller {
             }
         });
         self.show_cover();
+        self.show_in_windows();
+        self.refresh_lyrics(false);
         let mut logged_in = false;
         self.app(|_, app| logged_in = app.get_logged_in());
         if changed && logged_in && item.uri.starts_with("spotify:track:") {
@@ -1096,6 +1313,7 @@ impl Controller {
         if open {
             self.show_cover();
         }
+        self.refresh_lyrics(open);
     }
 
     fn set_status(&self, status: &str) {
@@ -1114,10 +1332,20 @@ impl Controller {
         } else {
             self.ticker.stop();
         }
+        self.on_position();
+    }
+
+    /// Cambió algo de la reproducción que no se deduce del reloj.
+    fn on_position(&self) {
         self.tick();
+        self.show_in_windows();
+        self.refresh_lyrics(false);
     }
 
     fn tick(&self) {
+        if self.hidden.get() {
+            return;
+        }
         let (position, duration) = {
             let player = self.player.borrow();
             (player.position.at(now_ms()), player.duration_ms)
@@ -1178,15 +1406,16 @@ fn track_title(item: &Entity) -> String {
     if is_speech(item) { "DJ".into() } else { item.name().to_owned() }
 }
 
+/// Una por carpeta: la instalada y la de desarrollo pueden convivir.
+pub fn instance_name() -> String {
+    format!("SpotyJGX-{}", config::home().display()).replace(['\\', '/'], "_")
+}
+
 /// Evita dos copias abiertas: compartirían la carpeta del motor y la segunda fallaría.
-pub fn only_instance() -> bool {
+pub fn only_instance(name: &str) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = format!("SpotyJGX-{}", config::home().display())
-        .replace(['\\', '/'], "_")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
     // SAFETY: el nombre termina en cero; el handle queda abierto a propósito hasta que cierre el proceso.
     unsafe {
         CreateMutexW(std::ptr::null(), 0, name.as_ptr());

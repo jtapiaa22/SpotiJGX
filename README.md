@@ -6,6 +6,7 @@ Cliente de Spotify propio para Windows, escrito en Rust. Uso personal; necesita 
 
 - **Audio:** [Spotify Soloist](https://developer.spotify.com/personal/documentation/soloist), el motor oficial. Corre oculto y se controla por un WebSocket local. Con Premium llega a 24-bit/44.1 kHz sin pérdida.
 - **Biblioteca y búsqueda:** Web API de Spotify (tier Personal), con inicio de sesión PKCE.
+- **Letras:** vienen de [LRCLIB](https://lrclib.net), un servicio libre. Solo se consultan con la letra abierta, y reciben el título, el artista, el álbum y la duración del tema.
 - **Interfaz:** [Slint](https://slint.dev), nativa, sin navegador embebido. El vidrio se dibuja con la placa de video. **Ajustes > Modo liviano** lo apaga y baja mucho la memoria. También se apaga si desactivás los efectos de transparencia de Windows.
 
 ## Instalar
@@ -18,6 +19,10 @@ Cliente de Spotify propio para Windows, escrito en Rust. Uso personal; necesita 
    - Creá una app de Web API con el Redirect URI `http://127.0.0.1:8898/callback` y pegá su Client ID.
 
 Se instala en `%LOCALAPPDATA%\Programs\SpotyJGX`, junto con el motor y tus datos.
+
+## Ventana
+
+Al cerrarla, la música sigue y la app queda junto al reloj. Para terminarla: clic derecho en el ícono, **Salir**. Se cambia en **Ajustes > Ventana**. Las teclas multimedia y el panel de reproducción de Windows funcionan aunque la ventana esté cerrada.
 
 ## Mantenimiento
 
@@ -56,9 +61,12 @@ Prueba, compila, arma `dist/SpotyJGX-Setup.exe` y lo publica usando la variable 
 | `src/api.rs` | Inicio de sesión y Web API |
 | `src/controller.rs` | Une la interfaz con el motor y la API |
 | `src/images.rs`, `src/rows.rs` | Carátulas y listas, cargadas según lo visible |
+| `src/lyrics.rs` | Búsqueda y tiempos de las letras |
+| `src/shell.rs` | Ícono junto al reloj, teclas multimedia y panel de Windows |
 | `src/update.rs` | Actualizaciones de la app y del motor |
 | `src/window.rs` | Barra de título y transparencias de Windows |
 | `ui/theme.slint` | Colores, vidrio y curvas de animación |
+| `ui/lyrics.slint` | Letra que avanza con el tema |
 | `ui/menu.slint` | Menú de cada tema y selector de playlists |
 | `installer/` | Instalador, ícono y script para publicar |
 | `ui/player.slint` | Cápsula y reproductor a pantalla completa |

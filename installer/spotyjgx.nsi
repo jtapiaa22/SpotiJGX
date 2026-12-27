@@ -60,7 +60,7 @@ Function ${un}WaitForClose
     IfSilent 0 +3
       SetErrorLevel 2
       Abort
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "SpotyJGX está abierta. Cerrala y tocá Reintentar." IDRETRY retry
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "SpotyJGX está abierta. Cerrala con clic derecho en su ícono junto al reloj, Salir, y tocá Reintentar." IDRETRY retry
     Abort
   closed:
     FileClose $1

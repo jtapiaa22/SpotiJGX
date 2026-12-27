@@ -78,6 +78,13 @@ export global App {
     in-out property <bool> exclusive;
     in-out property <bool> normalize;
     in-out property <bool> light-mode;
+    in-out property <bool> background;     // sigue sonando al cerrar la ventana
+
+    in property <bool> lyrics-open;
+    in property <[string]> lyrics;
+    in property <bool> lyrics-synced;
+    in property <int> lyric-line: -1;      // la que suena; -1 antes de la primera
+    in property <string> lyrics-note;      // qué pasa cuando no hay letra para mostrar
 
     callback open-nav(string);
     callback open-playlist(int);
@@ -112,6 +119,9 @@ export global App {
     callback login(string);
     callback audio-changed();
     callback light-mode-changed();
+    callback background-changed();
+    callback toggle-lyrics();
+    callback seek-line(int);
     callback expand(bool);
 
     public pure function clock(ms: float) -> string {

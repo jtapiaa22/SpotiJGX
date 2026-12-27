@@ -109,7 +109,7 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
     timer.start(TimerMode::Repeated, Duration::from_millis(1100), move || {
         let ui = weak.unwrap();
         let app = ui.global::<App>();
-        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica", "7-menu", "8-selector"];
+        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica", "7-menu", "8-selector", "9-letra-chica", "10-letra"];
         let current = step.get();
         let started = std::time::Instant::now();
         let shot = ui.window().take_snapshot().expect("sin captura");
@@ -156,6 +156,23 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
                 app.set_picker_title("Ruta 40".into());
                 app.set_picker_open(true);
             }
+            7 => {
+                let lines = [
+                    "Se apagó la última luz del bar", "y la calle quedó para los dos", "",
+                    "Una línea bastante más larga que las demás, para ver cómo se acomoda al ancho",
+                    "Vamos despacio, no hay adónde llegar", "que la noche recién empezó", "Neón, neón",
+                    "pintame la cara de color", "Neón, neón", "que mañana sale el sol",
+                ];
+                let lines: Vec<slint::SharedString> = lines.map(Into::into).into();
+                app.set_picker_open(false);
+                app.set_playing(true);
+                app.set_expanded(true);
+                app.set_lyrics(ModelRc::new(VecModel::from(lines)));
+                app.set_lyrics_synced(true);
+                app.set_lyrics_open(true);
+                app.set_lyric_line(4);
+            }
+            8 => ui.window().set_size(slint::LogicalSize::new(1240.0, 780.0)),
             _ => slint::quit_event_loop().expect("sin bucle de eventos"),
         }
         step.set(current + 1);

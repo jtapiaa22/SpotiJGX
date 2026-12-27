@@ -32,15 +32,32 @@ pub fn transparency_enabled() -> bool {
 const DARK_MODE: u32 = 20;
 const CAPTION_COLOR: u32 = 35;
 
-/// Barra de título oscura. El identificador de la ventana existe recién al mostrarse.
-pub fn dark_title_bar(ui: &MainWindow) {
+/// Barra de título oscura y con el color del fondo. El identificador de la ventana existe
+/// recién al mostrarse, y cambia cada vez que se oculta y vuelve.
+pub fn dress(ui: &MainWindow) {
     let weak = ui.as_weak();
     Timer::single_shot(Duration::ZERO, move || {
         let Some(ui) = weak.upgrade() else { return };
         set_attribute(&ui, DARK_MODE, 1);
-        // Si ya hay carátula, su color manda.
-        if ui.global::<App>().get_backdrop().size().width == 0 {
-            set_attribute(&ui, CAPTION_COLOR, colorref(BASE));
+        match ui.global::<App>().get_backdrop().to_rgb8() {
+            Some(backdrop) => tint_title_bar(&ui, &backdrop),
+            None => set_attribute(&ui, CAPTION_COLOR, colorref(BASE)),
+        }
+    });
+}
+
+/// Muestra la ventana si estaba oculta o minimizada y la pone adelante.
+pub fn bring_to_front(ui: &MainWindow) {
+    if ui.show().is_err() {
+        return;
+    }
+    ui.window().set_minimized(false);
+    dress(ui);
+    let weak = ui.as_weak();
+    Timer::single_shot(Duration::ZERO, move || {
+        if let Some(hwnd) = weak.upgrade().and_then(|ui| handle(&ui)) {
+            // SAFETY: el HWND es de una ventana viva.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
         }
     });
 }
@@ -69,14 +86,20 @@ fn colorref([r, g, b]: [u8; 3]) -> u32 {
     u32::from_be_bytes([0, b, g, r])
 }
 
-fn set_attribute(ui: &MainWindow, attribute: u32, value: u32) {
+fn handle(ui: &MainWindow) -> Option<windows_sys::Win32::Foundation::HWND> {
     let owner = ui.window().window_handle();
-    let Ok(handle) = owner.window_handle() else { return };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    match owner.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+fn set_attribute(ui: &MainWindow, attribute: u32, value: u32) {
+    let Some(hwnd) = handle(ui) else { return };
     // SAFETY: el HWND es de una ventana viva y el tamaño corresponde a `value`.
     unsafe {
         windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            handle.hwnd.get() as _,
+            hwnd,
             attribute,
             (&raw const value).cast(),
             size_of::<u32>() as u32,

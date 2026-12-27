@@ -7,7 +7,9 @@ mod controller;
 mod demo;
 mod engine;
 mod images;
+mod lyrics;
 mod rows;
+mod shell;
 mod update;
 mod window;
 
@@ -20,12 +22,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = create_window(std::env::args().any(|arg| arg == "--light"))?;
         return demo::run(&ui, &folder);
     }
-    if !controller::only_instance() {
+    let instance = controller::instance_name();
+    if !controller::only_instance(&instance) {
+        shell::wake(&instance);
         return Ok(());
     }
     let ui = create_window(config.light_mode)?;
-    let controller = controller::start(&ui, config);
-    ui.run()?;
+    let controller = controller::start(&ui, config, &instance);
+    slint::ComponentHandle::show(&ui)?;
+    // Sin ventana visible la app sigue viva: solo termina con "Salir".
+    slint::run_event_loop_until_quit()?;
     controller.shutdown();
     Ok(())
 }
@@ -36,6 +42,6 @@ fn create_window(light: bool) -> Result<MainWindow, slint::PlatformError> {
     slint::BackendSelector::new().renderer_name(renderer.into()).select()?;
     let ui = MainWindow::new()?;
     slint::ComponentHandle::global::<Theme>(&ui).set_glass(!light && window::transparency_enabled());
-    window::dark_title_bar(&ui);
+    window::dress(&ui);
     Ok(ui)
 }

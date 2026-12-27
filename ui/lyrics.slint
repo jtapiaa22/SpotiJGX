@@ -1,0 +1,96 @@
+import { Theme } from "theme.slint";
+import { App } from "state.slint";
+
+// Letra que avanza sola. La rueda permite adelantarse; a los segundos vuelve a la línea que suena.
+export component LyricsView inherits Rectangle {
+    property <length> anchor: root.height * 0.36;
+    property <length> focus-y;      // centro de la línea que suena, dentro de `content`
+    property <length> scroll;
+    property <bool> manual: !App.lyrics-synced;
+    animate scroll { duration: 550ms; easing: spring(0); }
+    function follow() {
+        if (!root.manual) { root.scroll = root.anchor - (App.lyric-line < 0 ? 0px : root.focus-y); }
+    }
+    function reset() {
+        root.manual = !App.lyrics-synced;
+        if (root.manual) { root.scroll = 24px; } else { root.follow(); }
+    }
+    property <string> song: App.track-uri;
+    property <bool> synced: App.lyrics-synced;
+    property <int> count: App.lyrics.length;
+    property <int> line: App.lyric-line;
+    changed line => { root.follow(); }
+    changed song => { root.reset(); }
+    changed synced => { root.reset(); }
+    changed count => { root.reset(); }
+    changed height => { root.follow(); }
+    init => { root.reset(); }
+    clip: true;
+
+    back := Timer {
+        interval: 4s;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (App.lyrics-synced) { root.manual = false; root.follow(); }
+        }
+    }
+    TouchArea {
+        scroll-event(event) => {
+            root.manual = true;
+            root.scroll = clamp(root.scroll + event.delta-y, min(24px, root.height * 0.6 - content.height), max(24px, root.anchor));
+            back.running = false;
+            back.running = App.lyrics-synced;
+            accept
+        }
+        content := VerticalLayout {
+            x: 0;
+            y: root.scroll;
+            width: root.width;
+            height: self.preferred-height;
+            for line[index] in App.lyrics: entry := Rectangle {
+                property <bool> current: App.lyrics-synced && App.lyric-line == index;
+                property <length> middle: self.y + self.height / 2;
+                property <length> on-screen: root.scroll + self.middle;
+                function mark() { if (self.current) { root.focus-y = self.middle; root.follow(); } }
+                init => { self.mark(); }
+                changed current => { self.mark(); }
+                changed middle => { self.mark(); }
+                // Se desvanece cerca de los bordes en vez de cortarse.
+                opacity: clamp(min(self.on-screen, root.height - self.on-screen) / 80px, 0, 1);
+                accessible-role: button;
+                accessible-label: line;
+                accessible-action-default => { App.seek-line(index); }
+                VerticalLayout {
+                    padding-top: 9px;
+                    padding-bottom: 9px;
+                    Text {
+                        text: line == "" ? "♪" : line;
+                        color: Theme.text;
+                        opacity: entry.current ? 1 : !App.lyrics-synced ? 0.85 : touch.has-hover ? 0.65 : 0.36;
+                        animate opacity { duration: 260ms; }
+                        font-family: Theme.display-font;
+                        font-size: App.lyrics-synced ? 26px : 19px;
+                        font-weight: App.lyrics-synced ? 700 : 600;
+                        letter-spacing: -0.3px;
+                        wrap: word-wrap;
+                    }
+                }
+                touch := TouchArea {
+                    enabled: App.lyrics-synced;
+                    mouse-cursor: pointer;
+                    clicked => { root.manual = false; back.running = false; App.seek-line(index); root.follow(); }
+                }
+            }
+        }
+    }
+    if App.lyrics.length == 0: Text {
+        width: root.width - 40px;
+        text: App.lyrics-note;
+        color: Theme.text-dim;
+        font-size: 16px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}

@@ -155,11 +155,18 @@ export component SetupPage inherits ScrollView {
             }
         }
         Rectangle { height: 6px; }
-        Text { text: "Apariencia"; color: Theme.text; font-family: Theme.display-font; font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+        Text { text: "Ventana"; color: Theme.text; font-family: Theme.display-font; font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
         Rectangle {
             background: Theme.fill;
             border-radius: 20px;
             VerticalLayout {
+                Toggle {
+                    title: "Seguir sonando al cerrar la ventana";
+                    detail: "La app queda junto al reloj de Windows. Para cerrarla del todo, clic derecho en su ícono y Salir.";
+                    checked <=> App.background;
+                    toggled => { App.background-changed(); }
+                }
+                HorizontalLayout { height: 1px; padding-left: 16px; Rectangle { background: Theme.line; } }
                 Toggle {
                     title: "Modo liviano";
                     detail: "Dibuja sin la placa de video y usa mucha menos memoria, pero sin el desenfoque del vidrio. Se aplica al volver a abrir la app.";

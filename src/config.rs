@@ -49,6 +49,12 @@ pub struct Config {
     /// URI de las playlists fijadas, en el orden en que se muestran.
     pub pinned: Vec<String>,
     pub volume: u8,
+    /// Muestra la letra en el reproductor grande.
+    pub lyrics: bool,
+    /// Al cerrar la ventana la música sigue y la app queda junto al reloj.
+    pub background: bool,
+    /// Ya se explicó dónde queda la app al cerrar la ventana.
+    pub background_hint: bool,
 }
 
 impl Default for Config {
@@ -61,6 +67,9 @@ impl Default for Config {
             light_mode: false,
             pinned: Vec::new(),
             volume: 60,
+            lyrics: false,
+            background: true,
+            background_hint: false,
         }
     }
 }

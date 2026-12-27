@@ -1,6 +1,7 @@
 import { Theme, Motion } from "theme.slint";
 import { App } from "state.slint";
 import { Icon, IconButton, Art, Slider, Glass, Ambient } from "widgets.slint";
+import { LyricsView } from "lyrics.slint";
 
 component Quality inherits Rectangle {
     height: 20px;
@@ -158,6 +159,12 @@ export component PlayerPill inherits Glass {
 export component NowPlaying inherits Rectangle {
     property <length> art-size: min(420px, max(220px, root.height - 358px));
     property <length> column: max(root.art-size, 380px);
+    // Con la letra abierta, el reproductor se corre y las dos columnas quedan centradas.
+    property <length> verses: min(600px, root.width - root.column - 136px);
+    property <length> centered: (root.width - root.column) / 2;
+    property <length> aside: (root.width - root.column - 56px - root.verses) / 2;
+    property <float> split: App.lyrics-open ? 1 : 0;
+    animate split { duration: Theme.sheet; easing: spring(0); }
     clip: true;
     Ambient { width: 100%; height: 100%; source: App.backdrop; }
     // Frena los clics para que no lleguen a la ventana de atrás.
@@ -172,7 +179,27 @@ export component NowPlaying inherits Rectangle {
         label: "Cerrar reproductor";
         clicked => { App.expand(false); }
     }
+    IconButton {
+        x: parent.width - self.width - 18px;
+        y: 14px;
+        width: 40px;
+        height: 40px;
+        icon: @image-url("icons/lyrics.svg");
+        icon-size: 21px;
+        active: App.lyrics-open;
+        label: App.lyrics-open ? "Ocultar la letra" : "Ver la letra";
+        clicked => { App.toggle-lyrics(); }
+    }
+    LyricsView {
+        x: root.aside + root.column + 56px;
+        y: 62px;
+        width: root.verses;
+        height: root.height - 86px;
+        visible: root.split > 0.01;
+        opacity: root.split.clamp(0, 1);
+    }
     VerticalLayout {
+        x: root.centered + (root.aside - root.centered) * root.split;
         width: root.column;
         padding-top: 40px;
         alignment: center;
