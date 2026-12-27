@@ -43,6 +43,7 @@ Cliente de Spotify propio para Windows, escrito en Rust. Uso personal; necesita 
 | `src/images.rs`, `src/rows.rs` | Carátulas y listas, cargadas según lo visible |
 | `src/window.rs` | Barra de título y transparencias de Windows |
 | `ui/theme.slint` | Colores, vidrio y curvas de animación |
+| `ui/menu.slint` | Menú de cada tema y selector de playlists |
 | `ui/player.slint` | Cápsula y reproductor a pantalla completa |
 
 `cargo test` corre las pruebas. `cargo run --features demo -- --demo shots` guarda capturas con datos inventados; con `--light` usa el modo liviano y con `--demo medir` deja un tema simulado para medir consumo.

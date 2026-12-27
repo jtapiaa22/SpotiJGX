@@ -41,6 +41,7 @@ export component Sidebar inherits Glass {
         padding: 12px;
         spacing: 2px;
         NavItem { text: "Buscar"; icon: @image-url("icons/search.svg"); active: App.page == Page.list && App.nav == "search"; clicked => { App.open-nav("search"); } }
+        NavItem { text: "DJ"; icon: @image-url("icons/dj.svg"); active: App.dj-active; clicked => { App.play-dj(); } }
         NavItem { text: "Me gusta"; icon: @image-url("icons/heart.svg"); active: App.page == Page.list && App.nav == "liked"; clicked => { App.open-nav("liked"); } }
         NavItem { text: "Álbumes"; icon: @image-url("icons/album.svg"); active: App.page == Page.list && App.nav == "albums"; clicked => { App.open-nav("albums"); } }
         NavItem { text: "Recientes"; icon: @image-url("icons/clock.svg"); active: App.page == Page.list && App.nav == "recent"; clicked => { App.open-nav("recent"); } }
@@ -53,21 +54,41 @@ export component Sidebar inherits Glass {
         }
         ListView {
             vertical-stretch: 1;
-            for row[index] in App.playlists: Rectangle {
+            for row[index] in App.playlists: cell := Rectangle {
+                property <bool> hovered: area.has-hover || pin.has-hover;
                 height: 48px;
                 border-radius: 12px;
-                background: App.page == Page.list && App.nav == row.uri ? Theme.fill-hover : area.has-hover ? Theme.fill : transparent;
+                background: App.page == Page.list && App.nav == row.uri ? Theme.fill-hover : self.hovered ? Theme.fill : transparent;
                 accessible-role: button;
                 accessible-label: row.title;
                 accessible-action-default => { App.open-playlist(index); }
+                area := TouchArea { mouse-cursor: pointer; clicked => { App.open-playlist(index); } }
                 HorizontalLayout {
                     padding: 5px;
                     padding-left: 7px;
                     spacing: 11px;
                     Art { width: 38px; height: 38px; source: row.art; }
                     Text { text: row.title; color: Theme.text; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 14px;
+                            background: pin.has-hover ? Theme.fill-press : transparent;
+                            accessible-role: button;
+                            accessible-label: (row.pinned ? "Desfijar " : "Fijar ") + row.title;
+                            accessible-action-default => { App.toggle-pin(index); }
+                            if row.pinned || cell.hovered: Icon {
+                                width: 16px;
+                                height: 16px;
+                                source: row.pinned ? @image-url("icons/pin-fill.svg") : @image-url("icons/pin.svg");
+                                tint: row.pinned ? Theme.tint : Theme.text-dim;
+                            }
+                            pin := TouchArea { mouse-cursor: pointer; clicked => { App.toggle-pin(index); } }
+                        }
+                    }
                 }
-                area := TouchArea { mouse-cursor: pointer; clicked => { App.open-playlist(index); } }
             }
         }
         NavItem { text: "Ajustes"; icon: @image-url("icons/settings.svg"); active: App.page == Page.setup; clicked => { App.page = Page.setup; } }
@@ -77,8 +98,9 @@ export component Sidebar inherits Glass {
 component TrackRow inherits Rectangle {
     in property <Row> entry;
     in property <int> index;
-    property <bool> add-hover;
-    property <bool> hovered: area.has-hover || quick.has-hover || root.add-hover;
+    property <bool> more-hover;
+    property <bool> menu-open: App.menu-row == root.index;
+    property <bool> hovered: area.has-hover || quick.has-hover || root.more-hover || root.menu-open;
     property <bool> current: entry.uri != "" && entry.uri == App.track-uri;
     height: 56px;
     border-radius: 14px;
@@ -86,7 +108,19 @@ component TrackRow inherits Rectangle {
     accessible-role: list-item;
     accessible-label: entry.title + ", " + entry.subtitle;
     accessible-action-default => { App.play-row(root.index); }
-    area := TouchArea { double-clicked => { App.play-row(root.index); } }
+    function open-menu(x: length, y: length) {
+        App.menu-x = x;
+        App.menu-y = y;
+        App.menu-row = root.index;
+    }
+    area := TouchArea {
+        double-clicked => { App.play-row(root.index); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
     HorizontalLayout {
         padding-left: 8px;
         padding-right: 14px;
@@ -125,12 +159,17 @@ component TrackRow inherits Rectangle {
                 width: 30px;
                 height: 30px;
                 border-radius: 15px;
-                background: add.has-hover ? Theme.fill-press : transparent;
+                background: more.has-hover || root.menu-open ? Theme.fill-press : transparent;
                 accessible-role: button;
-                accessible-label: "Agregar a la cola";
-                accessible-action-default => { App.enqueue-row(root.index); }
-                if root.hovered: Icon { source: @image-url("icons/plus.svg"); tint: Theme.text-dim; }
-                add := TouchArea { mouse-cursor: pointer; changed has-hover => { root.add-hover = self.has-hover; } clicked => { App.enqueue-row(root.index); } }
+                accessible-label: "Opciones de " + entry.title;
+                accessible-action-default => { more.open(); }
+                if root.hovered: Icon { source: @image-url("icons/more.svg"); tint: Theme.text; }
+                more := TouchArea {
+                    function open() { root.open-menu(self.absolute-position.x, self.absolute-position.y + self.height + 4px); }
+                    mouse-cursor: pointer;
+                    changed has-hover => { root.more-hover = self.has-hover; }
+                    clicked => { self.open(); }
+                }
             }
         }
         Text {

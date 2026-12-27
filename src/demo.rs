@@ -33,12 +33,13 @@ fn rows(kind: &str, count: u32) -> ModelRc<Row> {
     let rows: Vec<Row> = (0..count)
         .map(|i| Row {
             kind: kind.into(),
-            uri: format!("demo:{i}").as_str().into(),
+            uri: format!("spotify:track:{i}").as_str().into(),
             title: titles[i as usize % 4].into(),
             subtitle: "Artista de prueba, Otra Voz".into(),
             album: "Disco inventado".into(),
             duration: "3:42".into(),
             art: art(i, style),
+            pinned: kind == "playlist" && i < 2,
         })
         .collect();
     ModelRc::new(VecModel::from(rows))
@@ -60,7 +61,7 @@ fn playing(ui: &MainWindow) {
     app.set_page(Page::List);
     app.set_logged_in(true);
     app.set_engine_state(EngineState::Ready);
-    app.set_nav("demo:2".into());
+    app.set_nav("spotify:track:2".into());
     app.set_header_kind("collection".into());
     app.set_header_title("Para manejar de noche".into());
     app.set_header_subtitle("Playlist inventada".into());
@@ -68,7 +69,7 @@ fn playing(ui: &MainWindow) {
     app.set_header_playable(true);
     app.set_rows(rows("track", 60));
     app.set_queue(rows("track", 12));
-    app.set_track_uri("demo:2".into());
+    app.set_track_uri("spotify:track:2".into());
     app.set_track_title("Neón".into());
     app.set_track_artist("Artista de prueba, Otra Voz".into());
     track(ui, 4);
@@ -85,6 +86,7 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
     let folder = std::path::PathBuf::from(folder);
     let app = ui.global::<App>();
     app.set_playlists(rows("playlist", 16));
+    app.set_own_playlists(rows("playlist", 6));
     app.set_device_name("SpotyJGX".into());
     app.set_engine_state(EngineState::NeedsKey);
     let timer = Timer::default();
@@ -106,7 +108,7 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
     timer.start(TimerMode::Repeated, Duration::from_millis(1100), move || {
         let ui = weak.unwrap();
         let app = ui.global::<App>();
-        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica"];
+        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica", "7-menu", "8-selector"];
         let current = step.get();
         let started = std::time::Instant::now();
         let shot = ui.window().take_snapshot().expect("sin captura");
@@ -138,6 +140,19 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
                 app.set_header_subtitle("1284 canciones".into());
                 app.set_header_playable(true);
                 app.set_rows(rows("track", 60));
+            }
+            5 => {
+                app.set_view_editable(true);
+                app.set_menu_x(560.0);
+                app.set_menu_y(300.0);
+                app.set_menu_row(3);
+                app.set_notice("Quitaste Marea baja".into());
+                app.set_can_undo(true);
+            }
+            6 => {
+                app.set_menu_row(-1);
+                app.set_picker_title("Ruta 40".into());
+                app.set_picker_open(true);
             }
             _ => slint::quit_event_loop().expect("sin bucle de eventos"),
         }

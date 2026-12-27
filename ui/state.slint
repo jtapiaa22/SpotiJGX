@@ -6,6 +6,7 @@ export struct Row {
     album: string,
     duration: string,
     art: image,
+    pinned: bool,
 }
 
 export enum Page { list, setup }
@@ -16,6 +17,7 @@ export global App {
     in-out property <Page> page: Page.setup;
     in property <string> nav;              // sección o URI resaltada en la barra lateral
     in property <[Row]> playlists;
+    in property <[Row]> own-playlists;     // las que se pueden editar
 
     in property <string> view-id;          // cambia al navegar; vuelve la lista arriba
     in property <string> header-kind;
@@ -28,12 +30,22 @@ export global App {
     in property <bool> loading;
     in property <string> empty-text;
     in property <string> notice;
+    in property <bool> can-undo;
+    in property <bool> view-editable;      // la playlist abierta es propia
+
+    in-out property <int> menu-row: -1;    // fila con el menú abierto
+    in-out property <length> menu-x;
+    in-out property <length> menu-y;
+    in-out property <bool> picker-open;
+    in property <string> picker-title;
 
     in-out property <string> query;
     in-out property <string> search-kind: "track";
 
     in property <string> track-uri;
     in property <string> track-title;
+    out property <bool> is-track: root.track-uri.starts-with("spotify:track:") && root.logged-in;
+    in property <bool> dj-active;
     in property <string> track-artist;
     in property <image> track-art;
     in property <image> track-hero;        // versión grande, solo con el reproductor abierto
@@ -67,6 +79,13 @@ export global App {
     callback play-row(int);
     callback enqueue-row(int);
     callback play-view(bool);
+    callback play-dj();
+    callback toggle-pin(int);
+    callback choose-playlist-for-row(int);
+    callback choose-playlist-for-current();
+    callback add-to-playlist(int);
+    callback remove-row(int);
+    callback undo();
     callback load-more();
     callback go-back();
     callback search(string, string);

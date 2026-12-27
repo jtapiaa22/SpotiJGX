@@ -32,6 +32,25 @@ impl Rows {
         self.notify.row_added(start, count);
     }
 
+    /// Quita todas las apariciones de un tema y corre las posiciones de los que siguen,
+    /// porque son las que se usan para reproducir. Devuelve las posiciones que ocupaba.
+    pub fn remove(&self, uri: &str) -> Vec<u32> {
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < self.items.borrow().len() {
+            let mut items = self.items.borrow_mut();
+            if items[index].uri == uri {
+                removed.push(items.remove(index).position);
+                drop(items);
+                self.notify.row_removed(index, 1);
+            } else {
+                items[index].position -= removed.len() as u32;
+                index += 1;
+            }
+        }
+        removed
+    }
+
     pub fn get(&self, index: usize) -> Option<Item> {
         self.items.borrow().get(index).cloned()
     }
@@ -80,6 +99,7 @@ impl Model for Rows {
             album: item.album.as_str().into(),
             duration: clock(item.duration_ms).into(),
             art: art.unwrap_or_else(Image::default),
+            pinned: item.pinned,
         })
     }
 
@@ -91,4 +111,32 @@ impl Model for Rows {
 fn clock(ms: u32) -> String {
     let seconds = ms / 1000;
     if seconds == 0 { String::new() } else { format!("{}:{:02}", seconds / 60, seconds % 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quitar_corre_las_posiciones() {
+        let rows = Rows::new(Rc::new(RefCell::new(Images::new(|_, _| {}))), true);
+        // La posición 1 es un hueco que la lista no muestra.
+        let item = |uri: &str, position| Item {
+            kind: Kind::Track,
+            uri: uri.into(),
+            title: String::new(),
+            subtitle: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            position,
+            thumb: None,
+            cover: None,
+            editable: false,
+            pinned: false,
+        };
+        rows.set(vec![item("a", 0), item("x", 2), item("b", 3), item("x", 4), item("c", 5)]);
+        assert_eq!(rows.remove("x"), [2, 4]);
+        let left: Vec<_> = rows.all().into_iter().map(|i| (i.uri, i.position)).collect();
+        assert_eq!(left, [("a".into(), 0), ("b".into(), 2), ("c".into(), 3)]);
+    }
 }

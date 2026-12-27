@@ -121,7 +121,14 @@ export component PlayerPill inherits Glass {
             }
         }
         if App.quality != "" && root.wide: Centered { Quality { } }
-        if App.track-uri != "" && App.logged-in: Centered {
+        if App.is-track: Centered {
+            IconButton {
+                icon: @image-url("icons/list-add.svg");
+                label: "Agregar a una playlist";
+                clicked => { App.choose-playlist-for-current(); }
+            }
+        }
+        if App.is-track: Centered {
             IconButton {
                 icon: App.saved ? @image-url("icons/heart-fill.svg") : @image-url("icons/heart.svg");
                 active: App.saved;
@@ -208,7 +215,16 @@ export component NowPlaying inherits Rectangle {
                 }
                 Text { text: App.track-artist; color: Theme.text-dim; font-size: 16px; overflow: elide; }
             }
-            if App.track-uri != "" && App.logged-in: Centered {
+            if App.is-track: Centered {
+                IconButton {
+                    background: Theme.fill;
+                    icon: @image-url("icons/list-add.svg");
+                    strong: true;
+                    label: "Agregar a una playlist";
+                    clicked => { App.choose-playlist-for-current(); }
+                }
+            }
+            if App.is-track: Centered {
                 IconButton {
                     background: Theme.fill;
                     icon: App.saved ? @image-url("icons/heart-fill.svg") : @image-url("icons/heart.svg");

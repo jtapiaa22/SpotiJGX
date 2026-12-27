@@ -74,6 +74,9 @@ pub struct Item {
     pub position: u32,
     pub thumb: Option<String>,
     pub cover: Option<String>,
+    /// Playlist propia o colaborativa: se le pueden agregar y quitar temas.
+    pub editable: bool,
+    pub pinned: bool,
 }
 
 impl Item {
@@ -162,10 +165,14 @@ struct Playlist {
     name: String,
     images: Option<Vec<Picture>>,
     owner: Option<Owner>,
+    #[serde(default)]
+    collaborative: bool,
 }
 
 #[derive(Deserialize)]
 struct Owner {
+    #[serde(default)]
+    id: String,
     display_name: Option<String>,
 }
 
@@ -214,13 +221,27 @@ impl Track {
             position,
             thumb,
             cover,
+            editable: false,
+            pinned: false,
         }
     }
 }
 
 fn collection(kind: Kind, uri: String, title: String, subtitle: String, images: Option<Vec<Picture>>) -> Item {
     let (thumb, cover) = pictures(images);
-    Item { kind, uri, title, subtitle, album: String::new(), duration_ms: 0, position: 0, thumb, cover }
+    Item {
+        kind,
+        uri,
+        title,
+        subtitle,
+        album: String::new(),
+        duration_ms: 0,
+        position: 0,
+        thumb,
+        cover,
+        editable: false,
+        pinned: false,
+    }
 }
 
 impl Album {
@@ -236,6 +257,11 @@ impl Playlist {
     fn item(self) -> Item {
         let owner = self.owner.and_then(|o| o.display_name).unwrap_or_default();
         collection(Kind::Playlist, self.uri, self.name, owner, self.images)
+    }
+
+    fn library_item(self, me: &str) -> Item {
+        let editable = self.collaborative || self.owner.as_ref().is_some_and(|o| o.id == me);
+        Item { editable, ..self.item() }
     }
 }
 
@@ -263,6 +289,8 @@ struct TokenReply {
 
 pub struct Api {
     http: ureq::Agent,
+    /// Dirección de la API; las pruebas la cambian por un servidor local.
+    base: String,
     client_id: Mutex<String>,
     token: Mutex<Option<Token>>,
     device: Mutex<Option<String>>,
@@ -282,7 +310,7 @@ pub fn agent() -> ureq::Agent {
 
 impl Api {
     pub fn new(client_id: String) -> Self {
-        Self { http: agent(), client_id: Mutex::new(client_id), token: Mutex::new(None), device: Mutex::new(None) }
+        Self { http: agent(), base: API.into(), client_id: Mutex::new(client_id), token: Mutex::new(None), device: Mutex::new(None) }
     }
 
     pub fn has_session(&self) -> bool {
@@ -373,7 +401,7 @@ impl Api {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<ureq::Body> {
-        let url = format!("{API}{path}");
+        let url = format!("{}{path}", self.base);
         let mut token = self.access_token(None)?;
         let mut renewed = false;
         let mut waits = 0;
@@ -381,7 +409,11 @@ impl Api {
             let auth = format!("Bearer {token}");
             let result = match (method, body) {
                 ("GET", _) => self.http.get(&url).header("Authorization", &auth).call(),
-                ("DELETE", _) => self.http.delete(&url).header("Authorization", &auth).call(),
+                ("DELETE", Some(body)) => {
+                    self.http.delete(&url).header("Authorization", &auth).force_send_body().send_json(body)
+                }
+                ("POST", Some(body)) => self.http.post(&url).header("Authorization", &auth).send_json(body),
+                ("DELETE", None) => self.http.delete(&url).header("Authorization", &auth).call(),
                 (_, Some(body)) => self.http.put(&url).header("Authorization", &auth).send_json(body),
                 (_, None) => self.http.put(&url).header("Authorization", &auth).send_empty(),
             };
@@ -482,16 +514,54 @@ impl Api {
     }
 
     pub fn playlists(&self) -> Result<Vec<Item>> {
+        #[derive(Deserialize)]
+        struct Me {
+            id: String,
+        }
+        let me = self.get::<Me>("/me")?.id;
         let mut all = Vec::new();
         let mut offset = Some(0);
         while let Some(from) = offset {
             // La API puede devolver huecos `null` entre las playlists.
             let raw = self.get::<Paging<Option<Playlist>>>(&format!("/me/playlists?limit=50&offset={from}"))?;
-            let batch = page(raw, from, |p, _| p.map(Playlist::item));
+            let batch = page(raw, from, |p, _| p.map(|p| p.library_item(&me)));
             all.extend(batch.items);
             offset = batch.next.filter(|next| *next < 1000);
         }
         Ok(all)
+    }
+
+    /// Agrega al final. Devuelve `false` si el tema ya estaba: Spotify no lo controla y lo duplicaría.
+    pub fn add_to_playlist(&self, id: &str, uri: &str) -> Result<bool> {
+        let mut offset = Some(0);
+        while let Some(from) = offset {
+            let fields = encode("next,items(item(uri))");
+            let path = format!(
+                "/playlists/{id}/items?limit=100&offset={from}&additional_types=track,episode&fields={fields}"
+            );
+            let raw: Value = self.get(&path)?;
+            let items = raw["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+            if items.iter().any(|entry| entry["item"]["uri"] == uri) {
+                return Ok(false);
+            }
+            offset = (raw["next"].is_string() && !items.is_empty()).then_some(from + items.len() as u32);
+        }
+        self.insert_in_playlist(id, uri, None)?;
+        Ok(true)
+    }
+
+    pub fn insert_in_playlist(&self, id: &str, uri: &str, position: Option<u32>) -> Result<()> {
+        let mut body = json!({ "uris": [uri] });
+        if let Some(position) = position {
+            body["position"] = position.into();
+        }
+        self.request("POST", &format!("/playlists/{id}/items"), Some(&body)).map(drop)
+    }
+
+    /// Quita todas las apariciones del tema.
+    pub fn remove_from_playlist(&self, id: &str, uri: &str) -> Result<()> {
+        let body = json!({ "items": [{ "uri": uri }] });
+        self.request("DELETE", &format!("/playlists/{id}/items"), Some(&body)).map(drop)
     }
 
     pub fn is_saved(&self, uri: &str) -> Result<bool> {
@@ -661,6 +731,82 @@ mod tests {
         let item = &page.items[0];
         assert_eq!((item.position, item.id(), item.subtitle.as_str()), (101, "1", "A"));
         assert_eq!((item.thumb.as_deref(), item.cover.as_deref()), (Some("tiny"), Some("mid")));
+    }
+
+    /// Atiende `replies.len()` pedidos y devuelve la línea y el cuerpo de cada uno.
+    fn serve(replies: Vec<&'static str>) -> (Api, std::thread::JoinHandle<Vec<(String, String)>>) {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut api = Api::new("id".into());
+        api.base = format!("http://{}", listener.local_addr().unwrap());
+        *api.token.lock().unwrap() =
+            Some(Token { access: "t".into(), expires: Instant::now() + Duration::from_secs(60) });
+        let server = std::thread::spawn(move || {
+            let answer = |reply: &str| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut request, mut size) = (String::new(), 0);
+                reader.read_line(&mut request).unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.to_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                (request.trim_end().to_owned(), String::from_utf8(body).unwrap())
+            };
+            replies.into_iter().map(answer).collect()
+        });
+        (api, server)
+    }
+
+    #[test]
+    fn agrega_quita_y_repone() {
+        let (api, server) = serve(vec![
+            r#"{"next":"x","items":[{"item":{"uri":"a"}},{"item":null}]}"#,
+            r#"{"next":null,"items":[{"item":{"uri":"b"}}]}"#,
+            "{}",
+            "{}",
+            "{}",
+        ]);
+        assert!(api.add_to_playlist("P", "nuevo").unwrap());
+        api.remove_from_playlist("P", "nuevo").unwrap();
+        api.insert_in_playlist("P", "nuevo", Some(4)).unwrap();
+        let seen = server.join().unwrap();
+        assert!(seen[1].0.contains("offset=2"), "{}", seen[1].0);
+        let sent = |i: usize| (seen[i].0.as_str(), serde_json::from_str::<Value>(&seen[i].1).unwrap());
+        assert_eq!(sent(2), ("POST /playlists/P/items HTTP/1.1", json!({ "uris": ["nuevo"] })));
+        assert_eq!(sent(3), ("DELETE /playlists/P/items HTTP/1.1", json!({ "items": [{ "uri": "nuevo" }] })));
+        assert_eq!(sent(4), ("POST /playlists/P/items HTTP/1.1", json!({ "uris": ["nuevo"], "position": 4 })));
+    }
+
+    #[test]
+    fn no_duplica_un_tema_que_ya_estaba() {
+        let (api, server) = serve(vec![r#"{"next":null,"items":[{"item":{"uri":"a"}}]}"#]);
+        assert!(!api.add_to_playlist("P", "a").unwrap());
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn solo_se_editan_playlists_propias_o_colaborativas() {
+        let editable = |owner: &str, collaborative: bool| {
+            let raw = json!({ "uri": "spotify:playlist:1", "owner": { "id": owner }, "collaborative": collaborative });
+            serde_json::from_value::<Playlist>(raw).unwrap().library_item("yo").editable
+        };
+        assert!(editable("yo", false) && editable("otro", true));
+        assert!(!editable("otro", false));
     }
 
     #[test]

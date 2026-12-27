@@ -4,6 +4,7 @@ import { Glass, Ambient } from "widgets.slint";
 import { Sidebar, LibraryPage, QueuePanel } from "library.slint";
 import { SetupPage } from "setup.slint";
 import { PlayerPill, NowPlaying } from "player.slint";
+import { TrackMenu, PlaylistPicker } from "menu.slint";
 
 export { App, Page, Row, EngineState, Theme }
 
@@ -22,6 +23,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(event) => {
+            if (event.text == Key.Escape && (App.menu-row >= 0 || App.picker-open)) { App.menu-row = -1; App.picker-open = false; return accept; }
             if (event.text == Key.Escape && App.expanded) { App.expand(false); return accept; }
             if (event.modifiers.control && (event.text == "f" || event.text == "k")) { App.expand(false); App.open-nav("search"); return accept; }
             if (event.modifiers.control && event.text == Key.RightArrow) { App.next(); return accept; }
@@ -79,15 +81,28 @@ export component MainWindow inherits Window {
                     visible: self.shown > 0.001;
                     opacity: self.shown.clamp(0, 1);
                     border-radius: 20px;
-                    width: min(parent.width - 40px, label.preferred-width + 40px);
+                    width: min(parent.width - 40px, label.preferred-width + 40px + (App.can-undo ? 84px : 0px));
                     height: 40px;
                     y: pill.y - (self.height + 12px) * self.shown;
                     label := Text {
-                        width: min(self.preferred-width, content.width - 80px);
+                        x: 20px;
+                        width: min(self.preferred-width, content.width - 164px);
                         text: toast.message;
                         color: Theme.text;
                         font-weight: 500;
                         overflow: elide;
+                    }
+                    if App.can-undo: Rectangle {
+                        x: parent.width - self.width - 6px;
+                        width: 84px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: undo.has-hover ? Theme.fill-press : Theme.fill;
+                        accessible-role: button;
+                        accessible-label: "Deshacer";
+                        accessible-action-default => { App.undo(); }
+                        Text { text: "Deshacer"; color: Theme.text; font-weight: 600; }
+                        undo := TouchArea { mouse-cursor: pointer; clicked => { App.undo(); } }
                     }
                 }
             }
@@ -100,5 +115,7 @@ export component MainWindow inherits Window {
             visible: self.shown > 0.001;
             animate shown { duration: Theme.sheet; easing: spring(0); }
         }
+        TrackMenu { width: 100%; height: 100%; }
+        PlaylistPicker { width: 100%; height: 100%; }
     }
 }

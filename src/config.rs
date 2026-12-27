@@ -46,6 +46,8 @@ pub struct Config {
     pub normalize: bool,
     /// Dibuja por CPU: sin desenfoque, pero con mucha menos memoria.
     pub light_mode: bool,
+    /// URI de las playlists fijadas, en el orden en que se muestran.
+    pub pinned: Vec<String>,
     pub volume: u8,
 }
 
@@ -57,6 +59,7 @@ impl Default for Config {
             exclusive: false,
             normalize: false,
             light_mode: false,
+            pinned: Vec::new(),
             volume: 60,
         }
     }

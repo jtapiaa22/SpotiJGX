@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DASHBOARD: &str = "https://developer.spotify.com/dashboard";
 const DOWNLOADS: &str = "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
+/// El DJ de Spotify es una playlist especial: el motor la reproduce con sus locuciones.
+const DJ: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 const CACHE_LIFE: Duration = Duration::from_secs(600);
 const CACHE_VIEWS: usize = 12;
 /// Temas que se mandan de una vez cuando la lista no es un álbum ni una playlist.
@@ -44,6 +46,17 @@ enum Job {
     CheckSaved(String),
     SetSaved(String, bool),
     Play { body: Value, fallback: String },
+    Add { playlist: Item, item: Item },
+    Remove { playlist: String, item: Item },
+    Restore(Removed),
+}
+
+/// Lo último que se quitó de una playlist, para poder deshacerlo.
+#[derive(Clone)]
+struct Removed {
+    playlist: String,
+    item: Item,
+    positions: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -87,7 +100,11 @@ pub struct Controller {
     engine: Engine,
     images: Rc<RefCell<Images>>,
     rows: Rc<Rows>,
+    /// Todas las playlists en el orden de Spotify; `playlists` las muestra con las fijadas arriba.
+    library: RefCell<Vec<Item>>,
     playlists: Rc<Rows>,
+    /// Playlists a las que se les puede agregar temas.
+    own_playlists: Rc<Rows>,
     queue: Rc<Rows>,
     location: RefCell<Location>,
     history: RefCell<Vec<Location>>,
@@ -96,6 +113,11 @@ pub struct Controller {
     generation: Arc<AtomicU64>,
     cache: RefCell<HashMap<View, Cached>>,
     player: RefCell<Player>,
+    /// Tema para el que está abierto el selector de playlists.
+    picked: RefCell<Option<Item>>,
+    removed: RefCell<Option<Removed>>,
+    /// Mientras se quita un tema no se piden más páginas: el corte entre ellas está por cambiar.
+    editing: Cell<bool>,
     /// Consultas de biblioteca; las de reproducción van aparte para no esperar detrás de una lista larga.
     library_jobs: Sender<Job>,
     control_jobs: Sender<Job>,
@@ -112,6 +134,8 @@ pub fn start(ui: &MainWindow, config: Config) -> Rc<Controller> {
         ui: ui.as_weak(),
         rows: Rows::new(images.clone(), true),
         playlists: Rows::new(images.clone(), false),
+        library: RefCell::default(),
+        own_playlists: Rows::new(images.clone(), false),
         queue: Rows::new(images.clone(), false),
         images,
         location: RefCell::new(section("liked")),
@@ -120,6 +144,9 @@ pub fn start(ui: &MainWindow, config: Config) -> Rc<Controller> {
         loading: Cell::new(false),
         cache: RefCell::default(),
         player: RefCell::default(),
+        picked: RefCell::default(),
+        removed: RefCell::default(),
+        editing: Cell::new(false),
         library_jobs: spawn_worker(&api, &engine, &generation, &config.device_name),
         control_jobs: spawn_worker(&api, &engine, &generation, &config.device_name),
         generation,
@@ -203,7 +230,7 @@ fn work(queue: &Receiver<Job>, api: &Api, engine: &Engine, current: &AtomicU64, 
             Job::Playlists => {
                 let result = api.playlists();
                 on_ui(move |c| match result {
-                    Ok(items) => c.playlists.set(items),
+                    Ok(items) => c.set_playlists(items),
                     Err(error) => c.on_error(&error),
                 });
             }
@@ -228,8 +255,37 @@ fn work(queue: &Receiver<Job>, api: &Api, engine: &Engine, current: &AtomicU64, 
                     on_ui(move |c| c.on_error(&error));
                 }
             }
+            Job::Add { playlist, item } => {
+                let result = api.add_to_playlist(playlist.id(), &item.uri);
+                on_ui(move |c| c.on_added(&playlist, result));
+            }
+            Job::Remove { playlist, item } => {
+                let result = api.remove_from_playlist(&playlist, &item.uri);
+                on_ui(move |c| c.on_removed(playlist, item, result));
+            }
+            Job::Restore(removed) => {
+                // De menor a mayor, cada posición ya vale en la lista que se va rearmando.
+                let result = (removed.positions.iter())
+                    .try_for_each(|p| api.insert_in_playlist(&removed.playlist, &removed.item.uri, Some(*p)));
+                on_ui(move |c| {
+                    match result {
+                        Ok(()) => c.notify("Listo, volvió a su lugar."),
+                        Err(error) => c.on_error(&error),
+                    }
+                    c.reload(&View::Playlist(removed.playlist));
+                });
+            }
         }
     }
+}
+
+/// Primero las fijadas, en el orden en que se fijaron; después el resto, como las da Spotify.
+fn arrange(items: Vec<Item>, pinned: &[String]) -> Vec<Item> {
+    let rank = |uri: &str| pinned.iter().position(|pin| pin == uri).unwrap_or(usize::MAX);
+    let mut items: Vec<Item> =
+        items.into_iter().map(|item| Item { pinned: pinned.contains(&item.uri), ..item }).collect();
+    items.sort_by_key(|item| rank(&item.uri));
+    items
 }
 
 impl Controller {
@@ -244,6 +300,7 @@ impl Controller {
         app.set_rows(ModelRc::from(self.rows.clone()));
         app.set_playlists(ModelRc::from(self.playlists.clone()));
         app.set_queue(ModelRc::from(self.queue.clone()));
+        app.set_own_playlists(ModelRc::from(self.own_playlists.clone()));
         {
             let config = self.config.borrow();
             app.set_device_name(config.device_name.as_str().into());
@@ -266,6 +323,13 @@ impl Controller {
         on!(on_open_row, |c, index| c.open_item(c.rows.get(index as usize), false));
         on!(on_play_row, |c, index| c.play_row(index as usize));
         on!(on_enqueue_row, |c, index| c.enqueue(index as usize));
+        on!(on_toggle_pin, |c, index| c.toggle_pin(index as usize));
+        on!(on_play_dj, |c| c.play_dj());
+        on!(on_choose_playlist_for_row, |c, index| c.choose_playlist(c.rows.get(index as usize)));
+        on!(on_choose_playlist_for_current, |c| c.choose_playlist(c.current_track()));
+        on!(on_add_to_playlist, |c, index| c.add_to_playlist(index as usize));
+        on!(on_remove_row, |c, index| c.remove_row(index as usize));
+        on!(on_undo, |c| c.undo());
         on!(on_play_view, |c, shuffle| c.play_view(shuffle));
         on!(on_load_more, |c| c.load_more());
         on!(on_go_back, |c| c.go_back());
@@ -340,7 +404,10 @@ impl Controller {
     }
 
     fn notify(&self, text: &str) {
-        self.app(|_, app| app.set_notice(text.into()));
+        self.app(|_, app| {
+            app.set_notice(text.into());
+            app.set_can_undo(false);
+        });
         self.notice_timer.start(TimerMode::SingleShot, Duration::from_secs(6), || {
             CONTROLLER.with(|cell| {
                 if let Some(c) = cell.get() {
@@ -446,6 +513,7 @@ impl Controller {
             app.set_header_subtitle(location.subtitle.as_str().into());
             app.set_header_art(art.unwrap_or_default());
             app.set_header_playable(!is_search && location.view != View::Albums);
+            app.set_view_editable(self.is_editable(&location));
             app.set_can_go_back(!self.history.borrow().is_empty());
             app.set_loading(self.loading.get());
             app.set_empty_text(if idle { "Buscá canciones, álbumes, artistas o playlists." } else { "" }.into());
@@ -471,7 +539,7 @@ impl Controller {
     }
 
     fn load_more(&self) {
-        if self.loading.get() {
+        if self.loading.get() || self.editing.get() {
             return;
         }
         if let Some(offset) = self.next.get() {
@@ -514,7 +582,7 @@ impl Controller {
 
     fn on_image(&self, key: Key, pixels: Option<crate::images::Pixels>) {
         self.images.borrow_mut().finish(key.clone(), pixels);
-        for rows in [&self.rows, &self.playlists, &self.queue] {
+        for rows in [&self.rows, &self.playlists, &self.own_playlists, &self.queue] {
             rows.image_ready(&key);
         }
         if key.style != Style::Thumb && self.player.borrow().shows(&key.url) {
@@ -523,6 +591,128 @@ impl Controller {
         if key.style == Style::Cover && self.location.borrow().art.as_deref() == Some(&key.url) {
             let art = self.images.borrow_mut().get(&key.url, Style::Cover);
             self.app(|_, app| app.set_header_art(art.unwrap_or_default()));
+        }
+    }
+
+    // --- Playlists ---
+
+    fn set_playlists(&self, items: Vec<Item>) {
+        *self.library.borrow_mut() = items;
+        self.show_playlists();
+    }
+
+    fn show_playlists(&self) {
+        let items = arrange(self.library.borrow().clone(), &self.config.borrow().pinned);
+        self.own_playlists.set(items.iter().filter(|item| item.editable).cloned().collect());
+        self.playlists.set(items);
+        self.app(|_, app| app.set_view_editable(self.is_editable(&self.location.borrow())));
+    }
+
+    fn toggle_pin(&self, index: usize) {
+        let Some(item) = self.playlists.get(index) else { return };
+        {
+            let mut config = self.config.borrow_mut();
+            if item.pinned {
+                config.pinned.retain(|uri| *uri != item.uri);
+            } else {
+                config.pinned.push(item.uri);
+            }
+            config.save();
+        }
+        self.show_playlists();
+    }
+
+    fn is_editable(&self, location: &Location) -> bool {
+        matches!(location.view, View::Playlist(_))
+            && self.own_playlists.all().iter().any(|own| Some(&own.uri) == location.context.as_ref())
+    }
+
+    fn current_track(&self) -> Option<Item> {
+        let uri = self.player.borrow().uri.clone();
+        let mut title = String::new();
+        self.app(|_, app| title = app.get_track_title().into());
+        Some(track_item(uri, title))
+    }
+
+    fn choose_playlist(&self, item: Option<Item>) {
+        let Some(item) = item else { return };
+        if self.own_playlists.all().is_empty() {
+            return self.notify("No tenés playlists propias para agregarle temas.");
+        }
+        self.app(|_, app| {
+            app.set_picker_title(item.title.as_str().into());
+            app.set_picker_open(true);
+        });
+        *self.picked.borrow_mut() = Some(item);
+    }
+
+    fn add_to_playlist(&self, index: usize) {
+        self.app(|_, app| app.set_picker_open(false));
+        let picked = self.picked.borrow_mut().take();
+        if let (Some(playlist), Some(item)) = (self.own_playlists.get(index), picked) {
+            let _ = self.control_jobs.send(Job::Add { playlist, item });
+        }
+    }
+
+    fn on_added(&self, playlist: &Item, result: api::Result<bool>) {
+        match result {
+            Ok(true) => {
+                self.notify(&format!("Agregado a {}", playlist.title));
+                self.reload(&View::Playlist(playlist.id().to_owned()));
+            }
+            Ok(false) => self.notify(&format!("Ya estaba en {}", playlist.title)),
+            Err(error) => self.on_error(&error),
+        }
+    }
+
+    fn remove_row(&self, index: usize) {
+        let View::Playlist(playlist) = self.location.borrow().view.clone() else { return };
+        if let Some(item) = self.rows.get(index)
+            && !self.editing.replace(true)
+        {
+            let _ = self.library_jobs.send(Job::Remove { playlist, item });
+        }
+    }
+
+    fn on_removed(&self, playlist: String, item: Item, result: api::Result<()>) {
+        self.editing.set(false);
+        if let Err(error) = result {
+            return self.on_error(&error);
+        }
+        let view = View::Playlist(playlist.clone());
+        let title = item.title.clone();
+        let mut positions = vec![item.position];
+        if self.location.borrow().view == view {
+            positions = self.rows.remove(&item.uri);
+            self.next.set(self.next.get().map(|next| next - positions.len() as u32));
+        } else {
+            self.cache.borrow_mut().remove(&view);
+        }
+        *self.removed.borrow_mut() = Some(Removed { playlist, item, positions });
+        self.notify(&format!("Quitaste {title}"));
+        self.app(|_, app| app.set_can_undo(true));
+    }
+
+    fn undo(&self) {
+        let removed = self.removed.borrow_mut().take();
+        if let Some(removed) = removed {
+            self.app(|_, app| {
+                app.set_can_undo(false);
+                app.set_notice("".into());
+            });
+            let _ = self.library_jobs.send(Job::Restore(removed));
+        }
+    }
+
+    /// Descarta lo guardado de una vista y, si está en pantalla, la vuelve a pedir.
+    fn reload(&self, view: &View) {
+        let location = self.location.borrow().clone();
+        if location.view == *view {
+            self.rows.set(Vec::new());
+            self.cache.borrow_mut().remove(view);
+            self.show(location, false);
+        } else {
+            self.cache.borrow_mut().remove(view);
         }
     }
 
@@ -588,11 +778,7 @@ impl Controller {
             if matches!(self.location.borrow().view, View::Artist(_)) {
                 return self.play(json!({ "context_uri": uri }), uri);
             }
-            // Un contexto entero lo resuelve el motor local, sin pasar por la Web API.
-            if !self.player.borrow().active {
-                self.command("activate", Value::Null);
-            }
-            self.command("play", json!({ "uri": uri }));
+            self.play_whole(&uri);
             return;
         }
         let count = self.rows.all().len();
@@ -600,6 +786,28 @@ impl Controller {
             let start = if shuffle { getrandom::u32().unwrap_or(0) as usize % count } else { 0 };
             self.play_row(start);
         }
+    }
+
+    /// Un contexto entero lo resuelve el motor local, sin pasar por la Web API.
+    fn play_whole(&self, uri: &str) -> bool {
+        if !self.player.borrow().active && !self.command("activate", Value::Null) {
+            return false;
+        }
+        self.command("play", json!({ "uri": uri }))
+    }
+
+    fn play_dj(&self) {
+        let mut active = false;
+        self.app(|_, app| active = app.get_dj_active());
+        if active {
+            // Ya está puesto: volver a pedirlo lo reiniciaría.
+            if !self.player.borrow().playing {
+                self.play_pause();
+            }
+        } else if !self.play_whole(DJ) {
+            return;
+        }
+        self.expand(true);
     }
 
     fn enqueue(&self, index: usize) {
@@ -711,7 +919,10 @@ impl Controller {
                 self.set_options(state.options.clone());
                 self.set_status(&state.status);
                 let quality = state.audio_quality.label();
-                self.app(|_, app| app.set_quality(quality.as_str().into()));
+                self.app(|_, app| {
+                    app.set_quality(quality.as_str().into());
+                    app.set_dj_active(state.context.uri == DJ);
+                });
             }
             Event::Track(item) => self.set_track(&item),
             Event::PlayStatus(status) => self.set_status(&status),
@@ -766,7 +977,7 @@ impl Controller {
         let show = item.decorations.parent.as_ref().map(|p| p.entity.name().to_owned()).unwrap_or_default();
         self.app(|_, app| {
             app.set_track_uri(item.uri.as_str().into());
-            app.set_track_title(item.name().into());
+            app.set_track_title(track_title(item).as_str().into());
             app.set_track_artist(if creators.is_empty() { show } else { creators }.as_str().into());
             app.set_duration_ms(item.decorations.playback.duration_ms as f32);
             if changed {
@@ -864,16 +1075,36 @@ impl Controller {
 fn queue_item(entry: QueueEntry) -> Item {
     let item = entry.item;
     Item {
-        kind: Kind::Track,
-        title: item.name().to_owned(),
-        subtitle: item.creators(),
-        album: String::new(),
+        subtitle: if is_speech(&item) { "Locución".into() } else { item.creators() },
         duration_ms: item.decorations.playback.duration_ms as u32,
-        position: 0,
         thumb: item.cover(&["small"]).map(str::to_owned),
-        cover: None,
-        uri: item.uri,
+        ..track_item(item.uri.clone(), track_title(&item))
     }
+}
+
+fn track_item(uri: String, title: String) -> Item {
+    Item {
+        kind: Kind::Track,
+        uri,
+        title,
+        subtitle: String::new(),
+        album: String::new(),
+        duration_ms: 0,
+        position: 0,
+        thumb: None,
+        cover: None,
+        editable: false,
+        pinned: false,
+    }
+}
+
+/// Las locuciones del DJ no son temas: no se guardan ni se agregan a una playlist.
+fn is_speech(item: &Entity) -> bool {
+    item.uri.starts_with("spotify:media:") || item.entity_type == "unknown"
+}
+
+fn track_title(item: &Entity) -> String {
+    if is_speech(item) { "DJ".into() } else { item.name().to_owned() }
 }
 
 /// Evita dos copias abiertas: compartirían la carpeta del motor y la segunda fallaría.
@@ -889,5 +1120,19 @@ pub fn only_instance() -> bool {
     unsafe {
         CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn las_fijadas_van_primero_y_en_su_orden() {
+        let items = ["a", "b", "c", "d"].map(|uri| track_item(uri.into(), String::new())).to_vec();
+        let pinned = ["d".to_owned(), "borrada".to_owned(), "b".to_owned()];
+        let sorted = arrange(items, &pinned);
+        let order: Vec<_> = sorted.iter().map(|item| (item.uri.as_str(), item.pinned)).collect();
+        assert_eq!(order, [("d", true), ("b", true), ("a", false), ("c", false)]);
     }
 }
