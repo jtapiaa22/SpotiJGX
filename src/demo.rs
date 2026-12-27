@@ -88,6 +88,7 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
     app.set_playlists(rows("playlist", 16));
     app.set_own_playlists(rows("playlist", 6));
     app.set_device_name("SpotyJGX".into());
+    app.set_version(crate::update::VERSION.into());
     app.set_engine_state(EngineState::NeedsKey);
     let timer = Timer::default();
     // `--demo medir`: deja un tema "sonando" para medir consumo, con el mismo avance de 1 s que la app.
@@ -125,6 +126,7 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
                 app.set_search_kind("album".into());
                 app.set_rows(rows("album", 23));
                 app.set_queue_open(true);
+                app.set_new_version("0.3.0".into());
                 app.set_notice("En la cola: Marea baja".into());
                 track(&ui, 9);
             }

@@ -177,6 +177,8 @@ pub enum Event {
     Error(String),
     /// Spotify no aceptó la vinculación; solo se sabe por el registro del motor.
     LoginRejected,
+    /// Días que le quedan a esta versión del motor.
+    Expires(u32),
 }
 
 /// Traduce un mensaje del WebSocket. Los tipos desconocidos se ignoran.
@@ -272,6 +274,15 @@ impl Engine {
         self.shared.restart.store(true, Ordering::SeqCst);
         kill(&self.shared);
         let _ = self.wake.send(());
+    }
+
+    /// Detiene el motor, corre `action` y lo vuelve a arrancar. Bloquea: no usar en el hilo de la interfaz.
+    pub fn while_stopped<T>(&self, action: impl FnOnce() -> T) -> T {
+        self.shared.hold.store(true, Ordering::SeqCst);
+        kill(&self.shared);
+        let result = action();
+        self.resume();
+        result
     }
 
     /// Abre una consola de Soloist para que el usuario pegue su key.
@@ -454,6 +465,9 @@ fn collect_log(shared: &Arc<Shared>, pipe: impl Read + Send + 'static) -> std::t
             if line.contains("login failed: make sure the API key is valid") {
                 (shared.emit)(Event::LoginRejected);
             }
+            if let Some(days) = days_left(&line) {
+                (shared.emit)(Event::Expires(days));
+            }
             let mut log = shared.log.lock().unwrap();
             if log.len() == 40 {
                 log.pop_front();
@@ -461,6 +475,11 @@ fn collect_log(shared: &Arc<Shared>, pipe: impl Read + Send + 'static) -> std::t
             log.push_back(line);
         }
     })
+}
+
+/// El motor anuncia su vencimiento al arrancar: "client expires in 87 days".
+fn days_left(line: &str) -> Option<u32> {
+    line.split_once("client expires in ")?.1.split(' ').next()?.parse().ok()
 }
 
 fn wait_for_port(shared: &Shared, file: &std::path::Path) -> Option<u16> {
@@ -564,6 +583,7 @@ mod tests {
         assert_eq!(quality.label(), "MUY ALTA");
         assert!(parse_event(r#"{"type":"command_result","command":"pause"}"#).is_none());
         assert!(parse_event("basura").is_none());
+        assert_eq!(days_left("19:57 I [/f:128 ] client expires in 87 days"), Some(87));
     }
 
     /// La consola para pegar la key tiene que leer de su ventana, no de nuestra entrada.

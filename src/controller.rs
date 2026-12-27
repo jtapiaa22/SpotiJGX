@@ -5,6 +5,7 @@ use crate::config::{self, Config};
 use crate::engine::{Engine, Entity, Event, LaunchOptions, Options, Position, QueueEntry, Status};
 use crate::images::{Images, Key, Style};
 use crate::rows::Rows;
+use crate::update::{self, Release};
 use crate::{App, EngineState, MainWindow, Page, Theme};
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Image, ModelRc, Timer, TimerMode};
@@ -17,7 +18,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DASHBOARD: &str = "https://developer.spotify.com/dashboard";
-const DOWNLOADS: &str = "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 /// El DJ de Spotify es una playlist especial: el motor la reproduce con sus locuciones.
 const DJ: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 const CACHE_LIFE: Duration = Duration::from_secs(600);
@@ -116,6 +116,7 @@ pub struct Controller {
     /// Tema para el que está abierto el selector de playlists.
     picked: RefCell<Option<Item>>,
     removed: RefCell<Option<Removed>>,
+    release: RefCell<Option<Release>>,
     /// Mientras se quita un tema no se piden más páginas: el corte entre ellas está por cambiar.
     editing: Cell<bool>,
     /// Consultas de biblioteca; las de reproducción van aparte para no esperar detrás de una lista larga.
@@ -146,6 +147,7 @@ pub fn start(ui: &MainWindow, config: Config) -> Rc<Controller> {
         player: RefCell::default(),
         picked: RefCell::default(),
         removed: RefCell::default(),
+        release: RefCell::default(),
         editing: Cell::new(false),
         library_jobs: spawn_worker(&api, &engine, &generation, &config.device_name),
         control_jobs: spawn_worker(&api, &engine, &generation, &config.device_name),
@@ -308,6 +310,7 @@ impl Controller {
             app.set_exclusive(config.exclusive);
             app.set_normalize(config.normalize);
             app.set_light_mode(config.light_mode);
+            app.set_version(update::VERSION.into());
             app.set_volume(f32::from(config.volume) / 100.0);
         }
 
@@ -346,9 +349,11 @@ impl Controller {
         on!(on_cycle_repeat, |c| c.cycle_repeat());
         on!(on_toggle_saved, |c| c.toggle_saved());
         on!(on_open_dashboard, |c| c.browse(DASHBOARD));
-        on!(on_open_downloads, |c| c.browse(DOWNLOADS));
         on!(on_setup_key, |c| c.engine.setup_key());
         on!(on_restart_engine, |c| c.engine.restart(launch_options(&c.config.borrow())));
+        on!(on_install_engine, |c| c.install_engine());
+        on!(on_check_update, |c| c.check_update(true));
+        on!(on_install_update, |c| c.install_update());
         on!(on_login, |c, id| c.login(id.trim()));
         on!(on_audio_changed, |c| c.audio_changed());
         on!(on_expand, |c, open| c.expand(open));
@@ -361,6 +366,7 @@ impl Controller {
         if self.api.has_session() {
             self.connected(ui);
         }
+        self.check_update(false);
     }
 
     pub fn shutdown(&self) {
@@ -592,6 +598,65 @@ impl Controller {
             let art = self.images.borrow_mut().get(&key.url, Style::Cover);
             self.app(|_, app| app.set_header_art(art.unwrap_or_default()));
         }
+    }
+
+    // --- Actualizaciones ---
+
+    /// Al abrir la app se busca en silencio; con el botón, avisa también si no hay nada.
+    fn check_update(&self, manual: bool) {
+        self.app(|_, app| app.set_checking_update(manual));
+        std::thread::spawn(move || {
+            let result = update::check();
+            on_ui(move |c| {
+                c.app(|_, app| app.set_checking_update(false));
+                match result {
+                    Ok(Some(release)) => {
+                        c.app(|_, app| app.set_new_version(release.version.as_str().into()));
+                        *c.release.borrow_mut() = Some(release);
+                    }
+                    Ok(None) if manual => c.notify("Ya tenés la última versión."),
+                    Err(error) if manual => c.notify(&error),
+                    _ => {}
+                }
+            });
+        });
+    }
+
+    fn install_update(&self) {
+        let Some(release) = self.release.borrow().clone() else { return };
+        self.app(|_, app| app.set_update_progress(0.0));
+        std::thread::spawn(move || {
+            let progress = |done| on_ui(move |c| c.app(|_, app| app.set_update_progress(done)));
+            let result = update::download(&release, &progress).and_then(|setup| update::install(&setup));
+            on_ui(move |c| match result {
+                // El instalador espera a que esta copia se cierre y abre la nueva.
+                Ok(()) => drop(slint::quit_event_loop()),
+                Err(error) => {
+                    c.app(|_, app| app.set_update_progress(-1.0));
+                    c.notify(&error);
+                }
+            });
+        });
+    }
+
+    fn install_engine(&self) {
+        self.app(|_, app| app.set_engine_progress(0.0));
+        let engine = self.engine.clone();
+        std::thread::spawn(move || {
+            let progress = |done| on_ui(move |c| c.app(|_, app| app.set_engine_progress(done)));
+            let result = update::download_engine(&progress).and_then(|source| {
+                engine
+                    .while_stopped(|| update::place_engine(&source))
+                    .map_err(|error| format!("No se pudo reemplazar el motor: {error}"))
+            });
+            on_ui(move |c| {
+                c.app(|_, app| app.set_engine_progress(-1.0));
+                match result {
+                    Ok(()) => c.notify("Motor de audio al día."),
+                    Err(error) => c.notify(&error),
+                }
+            });
+        });
     }
 
     // --- Playlists ---
@@ -934,6 +999,12 @@ impl Controller {
                 self.tick();
             }
             Event::Queue(upcoming) => self.queue.set(upcoming.into_iter().map(queue_item).collect()),
+            Event::Expires(days) => {
+                self.app(|_, app| app.set_engine_days(days as i32));
+                if days <= 7 {
+                    self.notify(&format!("El motor de audio vence en {days} días. Actualizalo en Ajustes."));
+                }
+            }
             Event::LoginRejected => {
                 let message = "Spotify rechazó la key de Soloist. Generá una nueva con la misma cuenta Premium y cargala con \"Cambiar key\".";
                 self.app(|_, app| app.set_engine_message(message.into()));

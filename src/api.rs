@@ -297,10 +297,14 @@ pub struct Api {
 }
 
 pub fn agent() -> ureq::Agent {
+    agent_with(Duration::from_secs(20))
+}
+
+pub fn agent_with(limit: Duration) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(limit))
         .tls_config(
             TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
         )

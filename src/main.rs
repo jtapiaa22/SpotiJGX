@@ -8,6 +8,7 @@ mod demo;
 mod engine;
 mod images;
 mod rows;
+mod update;
 mod window;
 
 slint::include_modules!();

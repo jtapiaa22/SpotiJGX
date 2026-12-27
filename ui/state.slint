@@ -65,6 +65,12 @@ export global App {
 
     in property <EngineState> engine-state: EngineState.starting;
     in property <string> engine-message;
+    in property <int> engine-days: -1;     // hasta que vence; negativo si no se sabe
+    in property <float> engine-progress: -1;   // descarga de 0 a 1; negativo si no hay
+    in property <string> version;
+    in property <string> new-version;      // vacío si no hay actualización
+    in property <bool> checking-update;
+    in property <float> update-progress: -1;
     in property <string> device-name;
     in property <bool> logged-in;
     in property <bool> logging-in;
@@ -98,7 +104,9 @@ export global App {
     callback cycle-repeat();
     callback toggle-saved();
     callback open-dashboard();
-    callback open-downloads();
+    callback install-engine();
+    callback check-update();
+    callback install-update();
     callback setup-key();
     callback restart-engine();
     callback login(string);

@@ -67,15 +67,18 @@ export component SetupPage inherits ScrollView {
             title: "Motor de audio";
             done: root.has-engine;
             problem: !root.has-engine;
-            detail: App.engine-state == EngineState.missing ? "Falta engine/soloist.exe. Bajalo de la página oficial de Spotify."
-                : App.engine-state == EngineState.expired ? "Esta versión de Soloist venció (duran 90 días). Bajá la nueva y reemplazá engine/soloist.exe."
-                : "Spotify Soloist, el motor oficial para uso personal.";
-            if !root.has-engine: HorizontalLayout {
+            detail: App.engine-progress >= 0 ? "Descargando de Spotify… " + round(App.engine-progress * 100) + " %"
+                : App.engine-state == EngineState.missing ? "Falta descargarlo. Se baja directo de Spotify, que es quien lo distribuye."
+                : App.engine-state == EngineState.expired ? "Esta versión venció (duran 90 días). Descargá la nueva para seguir escuchando."
+                : "Spotify Soloist, el motor oficial para uso personal." + (App.engine-days >= 0 ? " Vence en " + App.engine-days + " días." : "");
+            if App.engine-progress < 0: HorizontalLayout {
                 padding-top: 6px;
                 alignment: start;
-                spacing: 8px;
-                TextButton { text: "Ir a la descarga"; primary: true; clicked => { App.open-downloads(); } }
-                TextButton { text: "Ya lo reemplacé"; clicked => { App.restart-engine(); } }
+                TextButton {
+                    text: root.has-engine ? "Actualizar motor" : "Descargar motor";
+                    primary: !root.has-engine;
+                    clicked => { App.install-engine(); }
+                }
             }
         }
         Step {
@@ -162,6 +165,39 @@ export component SetupPage inherits ScrollView {
                     detail: "Dibuja sin la placa de video y usa mucha menos memoria, pero sin el desenfoque del vidrio. Se aplica al volver a abrir la app.";
                     checked <=> App.light-mode;
                     toggled => { App.light-mode-changed(); }
+                }
+            }
+        }
+        Rectangle { height: 6px; }
+        Text { text: "Actualizaciones"; color: Theme.text; font-family: Theme.display-font; font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+        Rectangle {
+            background: Theme.fill;
+            border-radius: 20px;
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 20px;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+                    horizontal-stretch: 1;
+                    Text { text: "SpotyJGX " + App.version; color: Theme.text; font-weight: 600; font-size: 14px; }
+                    Text {
+                        text: App.update-progress >= 0 ? "Descargando… " + round(App.update-progress * 100) + " %. La app se va a reiniciar sola."
+                            : App.new-version != "" ? "Hay una versión nueva: " + App.new-version + "."
+                            : "Se busca una versión nueva cada vez que abrís la app.";
+                        color: Theme.text-dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: App.new-version != "" ? "Actualizar" : App.checking-update ? "Buscando…" : "Buscar";
+                        primary: App.new-version != "";
+                        enabled: App.update-progress < 0 && !App.checking-update;
+                        clicked => { if (App.new-version != "") { App.install-update(); } else { App.check-update(); } }
+                    }
                 }
             }
         }

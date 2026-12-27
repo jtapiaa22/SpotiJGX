@@ -8,20 +8,35 @@ Cliente de Spotify propio para Windows, escrito en Rust. Uso personal; necesita 
 - **Biblioteca y búsqueda:** Web API de Spotify (tier Personal), con inicio de sesión PKCE.
 - **Interfaz:** [Slint](https://slint.dev), nativa, sin navegador embebido. El vidrio se dibuja con la placa de video. **Ajustes > Modo liviano** lo apaga y baja mucho la memoria. También se apaga si desactivás los efectos de transparencia de Windows.
 
-## Puesta en marcha
+## Instalar
 
-1. Bajá Soloist para Windows desde [Downloads and updates](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates) y extraelo en `engine/`.
-2. Compilá con `cargo build --release` y abrí `target/release/spotyjgx.exe`.
-3. Seguí los pasos de **Ajustes**:
+1. Bajá `SpotyJGX-Setup.exe` de la [última versión](https://github.com/jtapiaa22/SpotiJGX/releases/latest) y abrilo. No pide permisos de administrador. El instalador no está firmado, así que Windows puede mostrar un aviso: **Más información > Ejecutar de todas formas**.
+2. Seguí los pasos de **Ajustes**:
+   - Descargá el motor de audio. Se baja directo de Spotify, porque no se puede redistribuir.
    - Generá la key de Soloist en el [dashboard](https://developer.spotify.com/dashboard) y pegala en la consola que se abre.
    - Elegí "SpotyJGX" como dispositivo desde la app de Spotify, en la misma red.
    - Creá una app de Web API con el Redirect URI `http://127.0.0.1:8898/callback` y pegá su Client ID.
 
+Se instala en `%LOCALAPPDATA%\Programs\SpotyJGX`, junto con el motor y tus datos.
+
 ## Mantenimiento
 
-- Cada versión de Soloist vence a los 90 días. La app avisa: hay que reemplazar `engine/soloist.exe`.
-- La sesión de la Web API vence a los 180 días. Se renueva con **Reconectar**.
-- `engine/` y `data/` quedan fuera de git: el binario no se puede redistribuir y `data/` contiene tu key y tu sesión.
+- **App:** al abrirse busca una versión nueva en GitHub. Si hay, aparece **Actualizar** en la barra lateral: la descarga, comprueba su SHA-256, la instala y se vuelve a abrir.
+- **Motor:** cada versión vence a los 90 días. La app avisa una semana antes y lo reemplaza desde **Ajustes > Actualizar motor**, si trae la firma de Spotify.
+- **Sesión de la Web API:** vence a los 180 días. Se renueva con **Reconectar**.
+- `engine/` y `data/` quedan fuera de git: el motor no se puede redistribuir y `data/` contiene tu key y tu sesión.
+
+## Compilar y publicar
+
+`cargo build --release` deja la app en `target/release/`. Para el instalador hace falta [NSIS](https://nsis.sourceforge.io).
+
+Para sacar una versión: subí el número en `Cargo.toml`, hacé commit y push a `main`, y corré:
+
+```powershell
+.\installer\release.ps1 -Publish -Notes "Qué cambió"
+```
+
+Prueba, compila, arma `dist/SpotyJGX-Setup.exe` y lo publica usando la variable de entorno `GH_TK_SPOTYJGX`. Sin `-Publish` solo arma el instalador.
 
 ## Atajos
 
@@ -41,9 +56,11 @@ Cliente de Spotify propio para Windows, escrito en Rust. Uso personal; necesita 
 | `src/api.rs` | Inicio de sesión y Web API |
 | `src/controller.rs` | Une la interfaz con el motor y la API |
 | `src/images.rs`, `src/rows.rs` | Carátulas y listas, cargadas según lo visible |
+| `src/update.rs` | Actualizaciones de la app y del motor |
 | `src/window.rs` | Barra de título y transparencias de Windows |
 | `ui/theme.slint` | Colores, vidrio y curvas de animación |
 | `ui/menu.slint` | Menú de cada tema y selector de playlists |
+| `installer/` | Instalador, ícono y script para publicar |
 | `ui/player.slint` | Cápsula y reproductor a pantalla completa |
 
 `cargo test` corre las pruebas. `cargo run --features demo -- --demo shots` guarda capturas con datos inventados; con `--light` usa el modo liviano y con `--demo medir` deja un tema simulado para medir consumo.

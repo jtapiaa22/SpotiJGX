@@ -1,4 +1,5 @@
 /target
+/dist
 # Binario de Spotify: no se redistribuye, cada uno lo baja de la página oficial.
 /engine
 # Sesión, key y configuración personales.

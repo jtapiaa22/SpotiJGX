@@ -91,6 +91,11 @@ export component Sidebar inherits Glass {
                 }
             }
         }
+        if App.new-version != "": NavItem {
+            text: App.update-progress >= 0 ? "Descargando… " + round(App.update-progress * 100) + " %" : "Actualizar a " + App.new-version;
+            icon: @image-url("icons/update.svg");
+            clicked => { if (App.update-progress < 0) { App.install-update(); } }
+        }
         NavItem { text: "Ajustes"; icon: @image-url("icons/settings.svg"); active: App.page == Page.setup; clicked => { App.page = Page.setup; } }
     }
 }
