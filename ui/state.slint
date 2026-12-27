@@ -1,0 +1,93 @@
+export struct Row {
+    kind: string,       // track | album | artist | playlist
+    uri: string,
+    title: string,
+    subtitle: string,
+    album: string,
+    duration: string,
+    art: image,
+}
+
+export enum Page { list, setup }
+export enum EngineState { missing, needs-key, starting, waiting-pair, ready, expired, failed }
+
+// Estado que escribe Rust y acciones que atiende Rust.
+export global App {
+    in-out property <Page> page: Page.setup;
+    in property <string> nav;              // sección o URI resaltada en la barra lateral
+    in property <[Row]> playlists;
+
+    in property <string> view-id;          // cambia al navegar; vuelve la lista arriba
+    in property <string> header-kind;
+    in property <string> header-title;
+    in property <string> header-subtitle;
+    in property <image> header-art;
+    in property <bool> header-playable;
+    in property <bool> can-go-back;
+    in property <[Row]> rows;
+    in property <bool> loading;
+    in property <string> empty-text;
+    in property <string> notice;
+
+    in-out property <string> query;
+    in-out property <string> search-kind: "track";
+
+    in property <string> track-uri;
+    in property <string> track-title;
+    in property <string> track-artist;
+    in property <image> track-art;
+    in property <image> track-hero;        // versión grande, solo con el reproductor abierto
+    in property <bool> expanded;
+    in property <image> backdrop;
+    in property <bool> playing;
+    in property <bool> buffering;
+    in property <bool> saved;
+    in property <float> position-ms;
+    in property <float> duration-ms;
+    in-out property <float> volume;
+    in property <bool> shuffle;
+    in property <string> repeat: "off";
+    in property <string> quality;
+    in-out property <bool> queue-open;
+    in property <[Row]> queue;
+
+    in property <EngineState> engine-state: EngineState.starting;
+    in property <string> engine-message;
+    in property <string> device-name;
+    in property <bool> logged-in;
+    in property <bool> logging-in;
+    in-out property <string> client-id;
+    in-out property <bool> exclusive;
+    in-out property <bool> normalize;
+    in-out property <bool> light-mode;
+
+    callback open-nav(string);
+    callback open-playlist(int);
+    callback open-row(int);
+    callback play-row(int);
+    callback enqueue-row(int);
+    callback play-view(bool);
+    callback load-more();
+    callback go-back();
+    callback search(string, string);
+    callback play-pause();
+    callback next();
+    callback previous();
+    callback seek(float);
+    callback set-volume(float);
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback toggle-saved();
+    callback open-dashboard();
+    callback open-downloads();
+    callback setup-key();
+    callback restart-engine();
+    callback login(string);
+    callback audio-changed();
+    callback light-mode-changed();
+    callback expand(bool);
+
+    public pure function clock(ms: float) -> string {
+        floor(ms / 60000) + ":" + (mod(floor(ms / 1000), 60) < 10 ? "0" : "") + mod(floor(ms / 1000), 60)
+    }
+}

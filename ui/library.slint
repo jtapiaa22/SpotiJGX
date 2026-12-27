@@ -1,0 +1,353 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, Motion } from "theme.slint";
+import { App, Row, Page } from "state.slint";
+import { Icon, IconButton, TextButton, Art, Field, Glass, Segmented } from "widgets.slint";
+
+component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 38px;
+    border-radius: 12px;
+    background: root.active ? Theme.fill-hover : touch.pressed ? Theme.fill-press : touch.has-hover ? Theme.fill : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; width: 19px; height: 19px; tint: Theme.tint; }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 13.5px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component Sidebar inherits Glass {
+    width: 236px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 2px;
+        NavItem { text: "Buscar"; icon: @image-url("icons/search.svg"); active: App.page == Page.list && App.nav == "search"; clicked => { App.open-nav("search"); } }
+        NavItem { text: "Me gusta"; icon: @image-url("icons/heart.svg"); active: App.page == Page.list && App.nav == "liked"; clicked => { App.open-nav("liked"); } }
+        NavItem { text: "Álbumes"; icon: @image-url("icons/album.svg"); active: App.page == Page.list && App.nav == "albums"; clicked => { App.open-nav("albums"); } }
+        NavItem { text: "Recientes"; icon: @image-url("icons/clock.svg"); active: App.page == Page.list && App.nav == "recent"; clicked => { App.open-nav("recent"); } }
+        NavItem { text: "Más escuchado"; icon: @image-url("icons/star.svg"); active: App.page == Page.list && App.nav == "top"; clicked => { App.open-nav("top"); } }
+        HorizontalLayout {
+            height: 36px;
+            padding-left: 11px;
+            padding-top: 12px;
+            Text { text: "Playlists"; color: Theme.text-dim; font-size: 12px; font-weight: 600; }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for row[index] in App.playlists: Rectangle {
+                height: 48px;
+                border-radius: 12px;
+                background: App.page == Page.list && App.nav == row.uri ? Theme.fill-hover : area.has-hover ? Theme.fill : transparent;
+                accessible-role: button;
+                accessible-label: row.title;
+                accessible-action-default => { App.open-playlist(index); }
+                HorizontalLayout {
+                    padding: 5px;
+                    padding-left: 7px;
+                    spacing: 11px;
+                    Art { width: 38px; height: 38px; source: row.art; }
+                    Text { text: row.title; color: Theme.text; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                }
+                area := TouchArea { mouse-cursor: pointer; clicked => { App.open-playlist(index); } }
+            }
+        }
+        NavItem { text: "Ajustes"; icon: @image-url("icons/settings.svg"); active: App.page == Page.setup; clicked => { App.page = Page.setup; } }
+    }
+}
+
+component TrackRow inherits Rectangle {
+    in property <Row> entry;
+    in property <int> index;
+    property <bool> add-hover;
+    property <bool> hovered: area.has-hover || quick.has-hover || root.add-hover;
+    property <bool> current: entry.uri != "" && entry.uri == App.track-uri;
+    height: 56px;
+    border-radius: 14px;
+    background: root.current ? Theme.fill : root.hovered ? #ffffff0f : transparent;
+    accessible-role: list-item;
+    accessible-label: entry.title + ", " + entry.subtitle;
+    accessible-action-default => { App.play-row(root.index); }
+    area := TouchArea { double-clicked => { App.play-row(root.index); } }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 14px;
+        spacing: 13px;
+        VerticalLayout {
+            alignment: center;
+            Art {
+                width: 42px;
+                height: 42px;
+                source: entry.art;
+                // El botón sobre la miniatura reproduce con un solo clic.
+                if root.hovered: Rectangle {
+                    background: #00000080;
+                    Icon { width: 20px; height: 20px; source: @image-url("icons/play.svg"); }
+                }
+                quick := TouchArea { mouse-cursor: pointer; clicked => { App.play-row(root.index); } }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: root.width > 620px ? (root.width - 210px) * 0.58 : root.width - 170px;
+            spacing: 2px;
+            Text { text: entry.title; color: root.current ? Theme.tint : Theme.text; font-size: 14px; font-weight: 500; overflow: elide; }
+            Text { text: entry.subtitle; color: Theme.text-dim; font-size: 12px; overflow: elide; }
+        }
+        if root.width > 620px: Text {
+            text: entry.album;
+            color: Theme.text-dim;
+            vertical-alignment: center;
+            horizontal-stretch: 2;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 30px;
+                height: 30px;
+                border-radius: 15px;
+                background: add.has-hover ? Theme.fill-press : transparent;
+                accessible-role: button;
+                accessible-label: "Agregar a la cola";
+                accessible-action-default => { App.enqueue-row(root.index); }
+                if root.hovered: Icon { source: @image-url("icons/plus.svg"); tint: Theme.text-dim; }
+                add := TouchArea { mouse-cursor: pointer; changed has-hover => { root.add-hover = self.has-hover; } clicked => { App.enqueue-row(root.index); } }
+            }
+        }
+        Text {
+            width: 40px;
+            text: entry.duration;
+            color: Theme.text-dim;
+            font-size: 12px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component Card inherits Rectangle {
+    in property <Row> entry;
+    in property <int> index;
+    property <bool> round: entry.kind == "artist";
+    border-radius: 18px;
+    background: touch.has-hover ? Theme.fill : transparent;
+    transform-scale: touch.pressed ? 0.97 : 1;
+    animate transform-scale { duration: Theme.press; easing: Motion.ease-out; }
+    accessible-role: button;
+    accessible-label: entry.title + ", " + entry.subtitle;
+    accessible-action-default => { App.open-row(root.index); }
+    Art {
+        x: 9px;
+        y: 9px;
+        width: root.width - 18px;
+        height: self.width;
+        border-radius: root.round ? self.width / 2 : 12px;
+        source: entry.art;
+    }
+    Text {
+        x: 11px;
+        y: root.width - 1px;
+        width: root.width - 22px;
+        text: entry.title;
+        color: Theme.text;
+        font-weight: 600;
+        horizontal-alignment: root.round ? center : left;
+        overflow: elide;
+    }
+    Text {
+        x: 11px;
+        y: root.width + 18px;
+        width: root.width - 22px;
+        text: entry.subtitle;
+        color: Theme.text-dim;
+        font-size: 12px;
+        horizontal-alignment: root.round ? center : left;
+        overflow: elide;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { App.open-row(root.index); } }
+}
+
+export component LibraryPage inherits Rectangle {
+    callback leave-field();
+    public function focus-search() { field.activate(); }
+    function run-search() { App.search(App.query, App.search-kind); }
+    // Espacio al final para que la cápsula del reproductor no tape lo último.
+    property <length> tail: 104px;
+    property <bool> tracks: App.rows.length == 0 || App.rows[0].kind == "track";
+    property <int> columns: max(2, floor((root.width - 32px) / 176px));
+    // Espera a que se termine de tipear: cada búsqueda gasta cuota.
+    typing := Timer {
+        interval: 450ms;
+        running: false;
+        triggered => { self.running = false; root.run-search(); }
+    }
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 10px;
+        padding-top: App.header-kind == "search" ? 20px : 6px;
+        spacing: 14px;
+        // Siempre existe (con alto cero fuera de la búsqueda) para poder darle foco.
+        Rectangle {
+            height: App.header-kind == "search" ? 40px : 0px;
+            clip: true;
+            field := Field {
+                width: parent.width - 6px;
+                x: 0;
+                enabled: App.header-kind == "search";
+                icon: @image-url("icons/search.svg");
+                placeholder: "Artistas, canciones, álbumes y más";
+                text <=> App.query;
+                edited => { typing.running = false; typing.running = true; }
+                accepted => { typing.running = false; root.run-search(); }
+                cancelled => { root.leave-field(); }
+            }
+        }
+        if App.header-kind != "search": HorizontalLayout {
+            height: App.header-kind == "collection" ? 148px : 64px;
+            padding-right: 6px;
+            spacing: 18px;
+            if App.can-go-back: VerticalLayout {
+                alignment: center;
+                IconButton { background: Theme.fill; icon: @image-url("icons/back.svg"); strong: true; label: "Volver"; clicked => { App.go-back(); } }
+            }
+            if App.header-kind == "collection": Rectangle {
+                width: 148px;
+                Rectangle {
+                    border-radius: 14px;
+                    background: #1a1a20;
+                    drop-shadow-blur: 28px;
+                    drop-shadow-offset-y: 10px;
+                    drop-shadow-color: Theme.shadow;
+                }
+                Art { border-radius: 14px; source: App.header-art; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 4px;
+                Text {
+                    text: App.header-title;
+                    color: Theme.text;
+                    font-family: Theme.display-font;
+                    font-size: 32px;
+                    font-weight: 700;
+                    letter-spacing: -0.7px;
+                    overflow: elide;
+                }
+                if App.header-subtitle != "": Text { text: App.header-subtitle; color: Theme.text-dim; font-size: 14px; overflow: elide; }
+                if App.header-kind == "collection" && App.header-playable: HorizontalLayout {
+                    padding-top: 12px;
+                    alignment: start;
+                    spacing: 8px;
+                    TextButton { text: "Reproducir"; icon: @image-url("icons/play.svg"); primary: true; clicked => { App.play-view(false); } }
+                    TextButton { text: "Aleatorio"; icon: @image-url("icons/shuffle.svg"); clicked => { App.play-view(true); } }
+                }
+            }
+            if App.header-kind != "collection" && App.header-playable: VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    TextButton { text: "Reproducir"; icon: @image-url("icons/play.svg"); primary: true; clicked => { App.play-view(false); } }
+                    TextButton { text: "Aleatorio"; icon: @image-url("icons/shuffle.svg"); clicked => { App.play-view(true); } }
+                }
+            }
+        }
+        if App.header-kind == "search": HorizontalLayout {
+            padding-right: 6px;
+            Segmented {
+                property <[string]> kinds: ["track", "album", "artist", "playlist"];
+                options: ["Canciones", "Álbumes", "Artistas", "Playlists"];
+                current: App.search-kind == "album" ? 1 : App.search-kind == "artist" ? 2 : App.search-kind == "playlist" ? 3 : 0;
+                selected(index) => { App.search-kind = self.kinds[index]; root.run-search(); }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.tracks: ListView {
+                property <string> view-id: App.view-id;
+                property <length> remaining: self.content-height + self.content-y - self.visible-height;
+                changed view-id => { self.content-y = 0; }
+                changed remaining => { if (self.remaining < 500px) { App.load-more(); } }
+                for index in App.rows.length + 1: Rectangle {
+                    height: index < App.rows.length ? 56px : root.tail;
+                    if index < App.rows.length: TrackRow { entry: App.rows[index]; index: index; }
+                }
+            }
+            if !root.tracks: ListView {
+                property <string> view-id: App.view-id;
+                property <length> card: (self.visible-width - 10px) / root.columns;
+                property <int> lines: ceil(App.rows.length / root.columns);
+                property <length> remaining: self.content-height + self.content-y - self.visible-height;
+                changed view-id => { self.content-y = 0; }
+                changed remaining => { if (self.remaining < 500px) { App.load-more(); } }
+                for line in self.lines + 1: Rectangle {
+                    height: line < parent.lines ? parent.card + 46px : root.tail;
+                    for column in line < parent.lines ? root.columns : 0: Rectangle {
+                        x: column * self.width;
+                        width: (root.width - 36px) / root.columns;
+                        property <int> index: line * root.columns + column;
+                        if self.index < App.rows.length: Card { entry: App.rows[index]; index: index; }
+                    }
+                }
+            }
+            if App.rows.length == 0: Text {
+                text: App.loading ? "Cargando…" : App.empty-text;
+                color: Theme.text-dim;
+                font-size: 14px;
+                width: min(parent.width - 40px, 420px);
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component QueuePanel inherits Glass {
+    floating: true;
+    VerticalLayout {
+        padding: 16px;
+        padding-right: 8px;
+        spacing: 12px;
+        Text { text: "A continuación"; color: Theme.text; font-family: Theme.display-font; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+        Rectangle {
+            vertical-stretch: 1;
+            ListView {
+                for row in App.queue: Rectangle {
+                    height: 52px;
+                    HorizontalLayout {
+                        padding-right: 10px;
+                        spacing: 11px;
+                        VerticalLayout { alignment: center; Art { width: 40px; height: 40px; source: row.art; } }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: row.title; color: Theme.text; font-weight: 500; overflow: elide; }
+                            Text { text: row.subtitle; color: Theme.text-dim; font-size: 12px; overflow: elide; }
+                        }
+                    }
+                }
+            }
+            if App.queue.length == 0: Text { text: "La cola está vacía."; color: Theme.text-dim; }
+        }
+    }
+}

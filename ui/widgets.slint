@@ -1,0 +1,325 @@
+import { Theme, Motion } from "theme.slint";
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text;
+    width: 18px;
+    height: 18px;
+    colorize: root.tint;
+}
+
+// Superficie de vidrio: desenfoca lo que tiene detrás, con canto iluminado y sombra.
+export component Glass inherits Rectangle {
+    in property <bool> floating;
+    border-radius: 24px;
+    background: root.floating ? Theme.floating : Theme.panel;
+    backdrop-blur: Theme.blur;
+    border-width: 1px;
+    border-color: Theme.edge;
+    drop-shadow-blur: root.floating ? 32px : 0px;
+    drop-shadow-offset-y: root.floating ? 10px : 0px;
+    drop-shadow-color: root.floating ? Theme.shadow : transparent;
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <length> icon-size: 19px;
+    in property <bool> strong;          // controles principales: blanco pleno
+    callback clicked();
+    width: 36px;
+    height: 36px;
+    border-radius: self.height / 2;
+    background: touch.pressed ? Theme.fill-press : touch.has-hover ? Theme.fill : transparent;
+    transform-scale: touch.pressed ? 0.97 : 1;
+    animate transform-scale { duration: Theme.press; easing: Motion.ease-out; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    Icon {
+        source: root.icon;
+        width: root.icon-size;
+        height: root.icon-size;
+        tint: root.active ? Theme.tint : root.strong || touch.has-hover ? Theme.text : Theme.text-dim;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 38px;
+    min-width: content.min-width;
+    horizontal-stretch: 0;
+    border-radius: 19px;
+    background: root.primary ? (touch.has-hover ? #ffffff : #fffffff0)
+        : touch.pressed ? Theme.fill-press : touch.has-hover ? Theme.fill-hover : Theme.fill;
+    opacity: root.enabled ? 1 : 0.4;
+    transform-scale: touch.pressed ? 0.97 : 1;
+    animate transform-scale { duration: Theme.press; easing: Motion.ease-out; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    content := HorizontalLayout {
+        padding-left: root.icon.width > 0 ? 14px : 18px;
+        padding-right: 18px;
+        spacing: 6px;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; width: 16px; height: 16px; tint: root.primary ? Theme.on-light : Theme.text; }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            font-weight: 600;
+            color: root.primary ? Theme.on-light : Theme.text;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component Art inherits Rectangle {
+    in property <image> source;
+    in property <image> fallback: @image-url("icons/music.svg");
+    border-radius: 8px;
+    clip: true;
+    background: Theme.fill;
+    if root.source.width == 0: Icon {
+        source: root.fallback;
+        width: root.width * 0.38;
+        height: self.width;
+        tint: Theme.text-dim;
+    }
+    if root.source.width > 0: Image {
+        width: 100%;
+        height: 100%;
+        source: root.source;
+        image-fit: cover;
+    }
+}
+
+// Barra estilo iOS: sin perilla; engorda al pasar el puntero o arrastrar.
+export component Slider inherits Rectangle {
+    in property <float> value;             // 0..1
+    in property <string> label;
+    in property <bool> live;               // avisa mientras se arrastra, no solo al soltar
+    in property <length> thickness: 5px;
+    out property <bool> dragging: touch.pressed;
+    out property <float> shown: touch.pressed ? root.grabbed : root.value.clamp(0, 1);
+    // Se guarda aparte para que el valor no dependa del ancho que calcula el layout.
+    property <float> grabbed;
+    property <length> bar: touch.pressed ? root.thickness * 2 : touch.has-hover ? root.thickness * 1.5 : root.thickness;
+    animate bar { duration: Theme.quick; easing: Motion.ease-out; }
+    callback moved(float);
+    height: 20px;
+    min-width: 60px;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: round(root.shown * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-action-increment => { root.moved(min(1, root.value + 0.05)); }
+    accessible-action-decrement => { root.moved(max(0, root.value - 0.05)); }
+    Rectangle {
+        height: root.bar;
+        border-radius: self.height / 2;
+        background: Theme.fill-press;
+        clip: true;
+        Rectangle {
+            x: 0;
+            width: root.width * root.shown;
+            background: touch.pressed || touch.has-hover ? #ffffff : #ffffffd9;
+        }
+    }
+    touch := TouchArea {
+        property <float> at: (self.mouse-x / self.width).clamp(0, 1);
+        mouse-cursor: pointer;
+        moved => {
+            root.grabbed = self.at;
+            if (root.live) { root.moved(self.at); }
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { root.grabbed = self.at; }
+            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                root.moved(self.at);
+            }
+        }
+        scroll-event(event) => {
+            if (!root.live) { return reject; }
+            root.moved((root.value + (event.delta-y > 0 ? 0.04 : -0.04)).clamp(0, 1));
+            accept
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in property <image> icon;
+    in property <bool> enabled: true;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    callback accepted(string);
+    callback cancelled();
+    public function activate() { input.focus(); input.select-all(); }
+    height: 40px;
+    horizontal-stretch: 1;
+    border-radius: 13px;
+    background: input.has-focus ? Theme.fill-hover : Theme.fill;
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        spacing: 9px;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; width: 17px; height: 17px; tint: Theme.text-dim; }
+        }
+        Rectangle {
+            clip: true;
+            if input.text == "": Text { x: 0; text: root.placeholder; color: Theme.text-dim; font-size: 14px; }
+            input := TextInput {
+                width: 100%;
+                height: 100%;
+                vertical-alignment: center;
+                single-line: true;
+                enabled: root.enabled;
+                font-size: 14px;
+                color: Theme.text;
+                text-cursor-width: 2px;
+                selection-background-color: Theme.tint;
+                selection-foreground-color: Theme.on-light;
+                accessible-label: root.placeholder;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) { root.cancelled(); return accept; }
+                    reject
+                }
+            }
+        }
+    }
+}
+
+export component Toggle inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in-out property <bool> checked;
+    callback toggled();
+    function flip() { root.checked = !root.checked; root.toggled(); }
+    accessible-role: switch;
+    accessible-label: root.title;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.flip(); }
+    HorizontalLayout {
+        padding: 16px;
+        spacing: 20px;
+        VerticalLayout {
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text { text: root.title; color: Theme.text; font-weight: 600; font-size: 14px; }
+            Text { text: root.detail; color: Theme.text-dim; font-size: 12px; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 50px;
+                height: 30px;
+                border-radius: 15px;
+                background: root.checked ? Theme.success : Theme.fill-press;
+                animate background { duration: Theme.quick; easing: ease; }
+                Rectangle {
+                    // La perilla se estira hacia donde va mientras se la aprieta, como en iOS.
+                    width: touch.pressed ? 31px : 26px;
+                    x: root.checked ? parent.width - self.width - 2px : 2px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: #ffffff;
+                    drop-shadow-blur: 5px;
+                    drop-shadow-offset-y: 2px;
+                    drop-shadow-color: #00000040;
+                    animate x, width { duration: 300ms; easing: spring(0); }
+                }
+            }
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.flip(); } }
+}
+
+// Control segmentado: el fondo blanco se desliza hasta la opción elegida.
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    callback selected(int);
+    // Se anima la posición y no los píxeles, para que no se atrase al cambiar el ancho.
+    property <float> position: root.current;
+    animate position { duration: 320ms; easing: spring(0); }
+    property <length> segment: (self.width - 4px) / max(1, root.options.length);
+    height: 36px;
+    border-radius: 12px;
+    background: Theme.fill;
+    Rectangle {
+        x: 2px + root.segment * root.position;
+        width: root.segment;
+        height: parent.height - 4px;
+        border-radius: 10px;
+        background: Theme.fill-press;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
+    for option[index] in root.options: Rectangle {
+        x: 2px + root.segment * index;
+        width: root.segment;
+        accessible-role: tab;
+        accessible-label: option;
+        accessible-action-default => { root.selected(index); }
+        Text {
+            text: option;
+            color: index == root.current || area.has-hover ? Theme.text : Theme.text-dim;
+            font-weight: 600;
+            font-size: 12.5px;
+        }
+        area := TouchArea { mouse-cursor: pointer; clicked => { root.selected(index); } }
+    }
+}
+
+// Fondo de la ventana: la carátula difuminada, con fundido entre temas.
+export component Ambient inherits Rectangle {
+    in property <image> source;
+    in property <float> strength: 1;
+    property <image> first;
+    property <image> second;
+    property <bool> on-first;
+    background: Theme.base;
+    clip: true;
+    // Sin carátula quedan dos luces suaves, para que el vidrio tenga algo que mostrar.
+    if root.source.width == 0: Rectangle {
+        Rectangle { background: @radial-gradient(circle at self.width * 0.15 0px, #5a4a8c80 0%, #5a4a8c00 60%); }
+        Rectangle { background: @radial-gradient(circle at self.width * 0.95 self.height, #8c5a3c66 0%, #8c5a3c00 55%); }
+    }
+    init => { root.first = root.source; root.on-first = true; }
+    changed source => {
+        if (root.on-first) { root.second = root.source; } else { root.first = root.source; }
+        root.on-first = !root.on-first;
+    }
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.first;
+        image-fit: fill;
+        opacity: root.on-first ? root.strength : 0;
+        animate opacity { duration: 700ms; easing: ease-in-out; }
+    }
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.second;
+        image-fit: fill;
+        opacity: root.on-first ? 0 : root.strength;
+        animate opacity { duration: 700ms; easing: ease-in-out; }
+    }
+    Rectangle { background: @linear-gradient(180deg, #08080b40 0%, #08080b8c 100%); }
+}

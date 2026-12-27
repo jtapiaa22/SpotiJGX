@@ -1,0 +1,881 @@
+//! Une la interfaz con el motor de audio y la Web API. Todo este módulo corre en el hilo de la interfaz.
+
+use crate::api::{self, Api, Error, Item, Kind, View};
+use crate::config::{self, Config};
+use crate::engine::{Engine, Entity, Event, LaunchOptions, Options, Position, QueueEntry, Status};
+use crate::images::{Images, Key, Style};
+use crate::rows::Rows;
+use crate::{App, EngineState, MainWindow, Page, Theme};
+use serde_json::{Value, json};
+use slint::{ComponentHandle, Image, ModelRc, Timer, TimerMode};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DASHBOARD: &str = "https://developer.spotify.com/dashboard";
+const DOWNLOADS: &str = "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
+const CACHE_LIFE: Duration = Duration::from_secs(600);
+const CACHE_VIEWS: usize = 12;
+/// Temas que se mandan de una vez cuando la lista no es un álbum ni una playlist.
+const MAX_URIS: usize = 100;
+
+thread_local! {
+    static CONTROLLER: OnceCell<Rc<Controller>> = const { OnceCell::new() };
+}
+
+/// Ejecuta algo en el hilo de la interfaz desde cualquier otro hilo.
+fn on_ui(action: impl FnOnce(&Rc<Controller>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        CONTROLLER.with(|cell| {
+            if let Some(controller) = cell.get() {
+                action(controller);
+            }
+        });
+    });
+}
+
+enum Job {
+    Load { generation: u64, view: View, offset: u32 },
+    Playlists,
+    CheckSaved(String),
+    SetSaved(String, bool),
+    Play { body: Value, fallback: String },
+}
+
+#[derive(Clone)]
+struct Location {
+    view: View,
+    title: String,
+    subtitle: String,
+    art: Option<String>,
+    /// URI reproducible como contexto (álbum, playlist o artista).
+    context: Option<String>,
+}
+
+struct Cached {
+    items: Vec<Item>,
+    next: Option<u32>,
+    stored: Instant,
+}
+
+#[derive(Default)]
+struct Player {
+    uri: String,
+    cover: Option<String>,
+    hero: Option<String>,
+    position: Position,
+    duration_ms: f64,
+    playing: bool,
+    active: bool,
+    options: Options,
+}
+
+impl Player {
+    fn shows(&self, url: &str) -> bool {
+        [&self.cover, &self.hero].iter().any(|own| own.as_deref() == Some(url))
+    }
+}
+
+pub struct Controller {
+    ui: slint::Weak<MainWindow>,
+    config: RefCell<Config>,
+    api: Arc<Api>,
+    engine: Engine,
+    images: Rc<RefCell<Images>>,
+    rows: Rc<Rows>,
+    playlists: Rc<Rows>,
+    queue: Rc<Rows>,
+    location: RefCell<Location>,
+    history: RefCell<Vec<Location>>,
+    next: Cell<Option<u32>>,
+    loading: Cell<bool>,
+    generation: Arc<AtomicU64>,
+    cache: RefCell<HashMap<View, Cached>>,
+    player: RefCell<Player>,
+    /// Consultas de biblioteca; las de reproducción van aparte para no esperar detrás de una lista larga.
+    library_jobs: Sender<Job>,
+    control_jobs: Sender<Job>,
+    ticker: Timer,
+    notice_timer: Timer,
+}
+
+pub fn start(ui: &MainWindow, config: Config) -> Rc<Controller> {
+    let api = Arc::new(Api::new(config.client_id.clone()));
+    let generation = Arc::new(AtomicU64::new(0));
+    let engine = Engine::start(launch_options(&config), |event| on_ui(|c| c.on_engine(event)));
+    let images = Rc::new(RefCell::new(Images::new(|key, pixels| on_ui(|c| c.on_image(key, pixels)))));
+    let controller = Rc::new(Controller {
+        ui: ui.as_weak(),
+        rows: Rows::new(images.clone(), true),
+        playlists: Rows::new(images.clone(), false),
+        queue: Rows::new(images.clone(), false),
+        images,
+        location: RefCell::new(section("liked")),
+        history: RefCell::default(),
+        next: Cell::new(None),
+        loading: Cell::new(false),
+        cache: RefCell::default(),
+        player: RefCell::default(),
+        library_jobs: spawn_worker(&api, &engine, &generation, &config.device_name),
+        control_jobs: spawn_worker(&api, &engine, &generation, &config.device_name),
+        generation,
+        api,
+        engine,
+        config: RefCell::new(config),
+        ticker: Timer::default(),
+        notice_timer: Timer::default(),
+    });
+    controller.bind(ui);
+    CONTROLLER.with(|cell| cell.set(controller.clone()).ok());
+    controller
+}
+
+fn launch_options(config: &Config) -> LaunchOptions {
+    LaunchOptions {
+        device_name: config.device_name.clone(),
+        exclusive: config.exclusive,
+        normalize: config.normalize,
+        volume: config.volume,
+    }
+}
+
+fn section(name: &str) -> Location {
+    let (view, title) = match name {
+        "albums" => (View::Albums, "Álbumes"),
+        "recent" => (View::Recent, "Recientes"),
+        "top" => (View::Top, "Más escuchado"),
+        _ => (View::Liked, "Me gusta"),
+    };
+    Location { view, title: title.into(), subtitle: String::new(), art: None, context: None }
+}
+
+fn collection(item: &Item) -> Option<Location> {
+    let id = item.id().to_owned();
+    let view = match item.kind {
+        Kind::Album => View::Album(id),
+        Kind::Artist => View::Artist(id),
+        Kind::Playlist => View::Playlist(id),
+        Kind::Track => return None,
+    };
+    Some(Location {
+        view,
+        title: item.title.clone(),
+        subtitle: item.subtitle.clone(),
+        art: item.cover.clone(),
+        context: Some(item.uri.clone()),
+    })
+}
+
+fn kind_from(name: &str) -> Kind {
+    match name {
+        "album" => Kind::Album,
+        "artist" => Kind::Artist,
+        "playlist" => Kind::Playlist,
+        _ => Kind::Track,
+    }
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
+}
+
+fn spawn_worker(api: &Arc<Api>, engine: &Engine, generation: &Arc<AtomicU64>, device: &str) -> Sender<Job> {
+    let (jobs, queue) = channel();
+    let (api, engine, generation, device) = (api.clone(), engine.clone(), generation.clone(), device.to_owned());
+    std::thread::spawn(move || work(&queue, &api, &engine, &generation, &device));
+    jobs
+}
+
+fn work(queue: &Receiver<Job>, api: &Api, engine: &Engine, current: &AtomicU64, device: &str) {
+    while let Ok(job) = queue.recv() {
+        match job {
+            Job::Load { generation, view, offset } => {
+                // Si ya se navegó a otro lado, no gasta cuota.
+                if current.load(Ordering::SeqCst) == generation {
+                    let result = api.fetch(&view, offset);
+                    on_ui(move |c| c.on_page(generation, result));
+                }
+            }
+            Job::Playlists => {
+                let result = api.playlists();
+                on_ui(move |c| match result {
+                    Ok(items) => c.playlists.set(items),
+                    Err(error) => c.on_error(&error),
+                });
+            }
+            Job::CheckSaved(uri) => {
+                if let Ok(saved) = api.is_saved(&uri) {
+                    on_ui(move |c| c.on_saved(&uri, saved));
+                }
+            }
+            Job::SetSaved(uri, saved) => {
+                if let Err(error) = api.set_saved(&uri, saved) {
+                    on_ui(move |c| {
+                        c.on_saved(&uri, !saved);
+                        c.on_error(&error);
+                    });
+                }
+            }
+            Job::Play { body, fallback } => {
+                if let Err(error) = api.play(device, &body) {
+                    // Plan B: el motor local puede con el tema, aunque sin el resto de la lista.
+                    engine.cmd("activate");
+                    engine.send("play", json!({ "uri": fallback }));
+                    on_ui(move |c| c.on_error(&error));
+                }
+            }
+        }
+    }
+}
+
+impl Controller {
+    fn app(&self, action: impl FnOnce(&MainWindow, &App)) {
+        if let Some(ui) = self.ui.upgrade() {
+            action(&ui, &ui.global::<App>());
+        }
+    }
+
+    fn bind(self: &Rc<Self>, ui: &MainWindow) {
+        let app = ui.global::<App>();
+        app.set_rows(ModelRc::from(self.rows.clone()));
+        app.set_playlists(ModelRc::from(self.playlists.clone()));
+        app.set_queue(ModelRc::from(self.queue.clone()));
+        {
+            let config = self.config.borrow();
+            app.set_device_name(config.device_name.as_str().into());
+            app.set_client_id(config.client_id.as_str().into());
+            app.set_exclusive(config.exclusive);
+            app.set_normalize(config.normalize);
+            app.set_light_mode(config.light_mode);
+            app.set_volume(f32::from(config.volume) / 100.0);
+        }
+
+        // Cada acción de la interfaz toma una referencia propia al controlador.
+        macro_rules! on {
+            ($event:ident, |$c:ident $(, $arg:ident)*| $body:expr) => {{
+                let $c = self.clone();
+                app.$event(move |$($arg),*| { $body; });
+            }};
+        }
+        on!(on_open_nav, |c, name| c.open_nav(&name));
+        on!(on_open_playlist, |c, index| c.open_item(c.playlists.get(index as usize), true));
+        on!(on_open_row, |c, index| c.open_item(c.rows.get(index as usize), false));
+        on!(on_play_row, |c, index| c.play_row(index as usize));
+        on!(on_enqueue_row, |c, index| c.enqueue(index as usize));
+        on!(on_play_view, |c, shuffle| c.play_view(shuffle));
+        on!(on_load_more, |c| c.load_more());
+        on!(on_go_back, |c| c.go_back());
+        on!(on_search, |c, query, kind| c.search(&query, &kind));
+        on!(on_play_pause, |c| c.play_pause());
+        on!(on_next, |c| c.command("skip_next", Value::Null));
+        on!(on_previous, |c| c.command("skip_prev", Value::Null));
+        on!(on_seek, |c, value| c.seek(value));
+        on!(on_set_volume, |c, value| c.set_volume(value));
+        on!(on_toggle_shuffle, |c| {
+            let shuffle = c.player.borrow().options.shuffle;
+            c.command("set_shuffle", json!({ "enabled": !shuffle }))
+        });
+        on!(on_cycle_repeat, |c| c.cycle_repeat());
+        on!(on_toggle_saved, |c| c.toggle_saved());
+        on!(on_open_dashboard, |c| c.browse(DASHBOARD));
+        on!(on_open_downloads, |c| c.browse(DOWNLOADS));
+        on!(on_setup_key, |c| c.engine.setup_key());
+        on!(on_restart_engine, |c| c.engine.restart(launch_options(&c.config.borrow())));
+        on!(on_login, |c, id| c.login(id.trim()));
+        on!(on_audio_changed, |c| c.audio_changed());
+        on!(on_expand, |c, open| c.expand(open));
+        on!(on_light_mode_changed, |c| {
+            c.app(|_, app| c.config.borrow_mut().light_mode = app.get_light_mode());
+            c.config.borrow().save();
+            c.notify("Se aplica la próxima vez que abras la app.")
+        });
+
+        if self.api.has_session() {
+            self.connected(ui);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.config.borrow().save();
+    }
+
+    fn connected(&self, ui: &MainWindow) {
+        let app = ui.global::<App>();
+        app.set_logged_in(true);
+        app.set_page(Page::List);
+        let _ = self.library_jobs.send(Job::Playlists);
+        self.show(section("liked"), true);
+    }
+
+    fn login(&self, client_id: &str) {
+        if client_id.is_empty() {
+            return;
+        }
+        self.app(|_, app| app.set_logging_in(true));
+        let (api, client_id) = (self.api.clone(), client_id.to_owned());
+        std::thread::spawn(move || {
+            let result = api.login(&client_id);
+            on_ui(move |c| {
+                c.app(|_, app| app.set_logging_in(false));
+                match result {
+                    Ok(()) => {
+                        c.config.borrow_mut().client_id = client_id;
+                        c.config.borrow().save();
+                        c.app(|ui, _| c.connected(ui));
+                    }
+                    Err(error) => c.notify(&error.to_string()),
+                }
+            });
+        });
+    }
+
+    fn browse(&self, url: &str) {
+        if open::that_detached(url).is_err() {
+            self.notify(&format!("No se pudo abrir el navegador. Entrá a {url}"));
+        }
+    }
+
+    fn notify(&self, text: &str) {
+        self.app(|_, app| app.set_notice(text.into()));
+        self.notice_timer.start(TimerMode::SingleShot, Duration::from_secs(6), || {
+            CONTROLLER.with(|cell| {
+                if let Some(c) = cell.get() {
+                    c.app(|_, app| app.set_notice("".into()));
+                }
+            });
+        });
+    }
+
+    fn on_error(&self, error: &Error) {
+        if *error == Error::Login {
+            self.app(|_, app| {
+                app.set_logged_in(false);
+                app.set_page(Page::Setup);
+            });
+        }
+        self.notify(&error.to_string());
+    }
+
+    // --- Navegación ---
+
+    fn open_nav(&self, name: &str) {
+        self.app(|_, app| app.set_page(Page::List));
+        if name != "search" {
+            return self.show(section(name), true);
+        }
+        let mut query = (String::new(), String::new());
+        self.app(|_, app| query = (app.get_query().into(), app.get_search_kind().into()));
+        self.search(&query.0, &query.1);
+        self.app(|ui, _| ui.invoke_focus_search());
+    }
+
+    fn search(&self, query: &str, kind: &str) {
+        let view = View::Search(query.trim().to_owned(), kind_from(kind));
+        let location = Location { view, title: String::new(), subtitle: String::new(), art: None, context: None };
+        self.show(location, true);
+    }
+
+    fn open_item(&self, item: Option<Item>, from_sidebar: bool) {
+        if let Some(location) = item.as_ref().and_then(collection) {
+            self.app(|_, app| app.set_page(Page::List));
+            if !from_sidebar {
+                let current = self.location.borrow().clone();
+                self.history.borrow_mut().push(current);
+            }
+            self.show(location, from_sidebar);
+        }
+    }
+
+    fn go_back(&self) {
+        let previous = self.history.borrow_mut().pop();
+        if let Some(location) = previous {
+            self.show(location, false);
+        }
+    }
+
+    fn show(&self, location: Location, reset_history: bool) {
+        self.remember();
+        if reset_history {
+            self.history.borrow_mut().clear();
+        }
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let view = location.view.clone();
+        *self.location.borrow_mut() = location;
+
+        let cached = self.cache.borrow_mut().remove(&view).filter(|c| c.stored.elapsed() < CACHE_LIFE);
+        let idle = matches!(&view, View::Search(query, _) if query.is_empty());
+        let pending = cached.is_none() && !idle;
+        let (items, next) = cached.map(|c| (c.items, c.next)).unwrap_or_default();
+        self.rows.set(items);
+        self.next.set(next);
+        self.loading.set(pending);
+        self.show_header(generation, idle);
+        if pending {
+            let _ = self.library_jobs.send(Job::Load { generation, view, offset: 0 });
+        }
+    }
+
+    fn show_header(&self, generation: u64, idle: bool) {
+        let location = self.location.borrow();
+        let is_search = matches!(location.view, View::Search(..));
+        let kind = if is_search {
+            "search"
+        } else if location.context.is_some() {
+            "collection"
+        } else {
+            "section"
+        };
+        let nav = match &location.view {
+            View::Liked => "liked",
+            View::Albums => "albums",
+            View::Recent => "recent",
+            View::Top => "top",
+            View::Search(..) => "search",
+            _ => location.context.as_deref().unwrap_or_default(),
+        };
+        let art = location.art.as_deref().and_then(|url| self.images.borrow_mut().get(url, Style::Cover));
+        self.app(|_, app| {
+            app.set_view_id(generation.to_string().as_str().into());
+            app.set_nav(nav.into());
+            app.set_header_kind(kind.into());
+            app.set_header_title(location.title.as_str().into());
+            app.set_header_subtitle(location.subtitle.as_str().into());
+            app.set_header_art(art.unwrap_or_default());
+            app.set_header_playable(!is_search && location.view != View::Albums);
+            app.set_can_go_back(!self.history.borrow().is_empty());
+            app.set_loading(self.loading.get());
+            app.set_empty_text(if idle { "Buscá canciones, álbumes, artistas o playlists." } else { "" }.into());
+        });
+    }
+
+    /// Guarda la lista actual para que volver a ella sea instantáneo y no gaste cuota.
+    fn remember(&self) {
+        let items = self.rows.all();
+        if items.is_empty() {
+            return;
+        }
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= CACHE_VIEWS {
+            let oldest = cache.iter().min_by_key(|(_, c)| c.stored).map(|(view, _)| view.clone());
+            oldest.map(|view| cache.remove(&view));
+        }
+        let view = self.location.borrow().view.clone();
+        // "Recientes" cambia con cada tema: no vale la pena guardarla.
+        if view != View::Recent {
+            cache.insert(view, Cached { items, next: self.next.get(), stored: Instant::now() });
+        }
+    }
+
+    fn load_more(&self) {
+        if self.loading.get() {
+            return;
+        }
+        if let Some(offset) = self.next.get() {
+            self.loading.set(true);
+            let generation = self.generation.load(Ordering::SeqCst);
+            let view = self.location.borrow().view.clone();
+            let _ = self.library_jobs.send(Job::Load { generation, view, offset });
+        }
+    }
+
+    fn on_page(&self, generation: u64, result: api::Result<api::Page>) {
+        if generation != self.generation.load(Ordering::SeqCst) {
+            return;
+        }
+        self.loading.set(false);
+        let empty = match result {
+            Ok(page) => {
+                self.next.set(page.next);
+                if page.total > 0 && self.location.borrow().context.is_none() {
+                    let is_search = matches!(self.location.borrow().view, View::Search(..));
+                    let noun = if self.location.borrow().view == View::Albums { "álbumes" } else { "canciones" };
+                    if !is_search {
+                        self.app(|_, app| app.set_header_subtitle(format!("{} {noun}", page.total).as_str().into()));
+                    }
+                }
+                self.rows.append(page.items);
+                "No hay nada por acá.".to_owned()
+            }
+            Err(error) => {
+                self.next.set(None);
+                self.on_error(&error);
+                error.to_string()
+            }
+        };
+        self.app(|_, app| {
+            app.set_loading(false);
+            app.set_empty_text(empty.as_str().into());
+        });
+    }
+
+    fn on_image(&self, key: Key, pixels: Option<crate::images::Pixels>) {
+        self.images.borrow_mut().finish(key.clone(), pixels);
+        for rows in [&self.rows, &self.playlists, &self.queue] {
+            rows.image_ready(&key);
+        }
+        if key.style != Style::Thumb && self.player.borrow().shows(&key.url) {
+            self.show_cover();
+        }
+        if key.style == Style::Cover && self.location.borrow().art.as_deref() == Some(&key.url) {
+            let art = self.images.borrow_mut().get(&key.url, Style::Cover);
+            self.app(|_, app| app.set_header_art(art.unwrap_or_default()));
+        }
+    }
+
+    // --- Reproducción ---
+
+    fn command(&self, name: &str, fields: Value) -> bool {
+        let sent = self.engine.send(name, fields);
+        if !sent {
+            self.engine_unavailable();
+        }
+        sent
+    }
+
+    fn engine_unavailable(&self) {
+        self.app(|_, app| {
+            app.set_expanded(false);
+            app.set_page(Page::Setup);
+        });
+        self.notify("El motor de audio todavía no está listo.");
+    }
+
+    fn play_row(&self, index: usize) {
+        let Some(item) = self.rows.get(index) else { return };
+        let location = self.location.borrow();
+        let body = match (&location.view, &location.context) {
+            (View::Playlist(_) | View::Album(_), Some(context)) => api::play_context(context, item.position),
+            _ => {
+                let uris: Vec<String> = (self.rows.all().into_iter().skip(index))
+                    .filter(|item| item.kind == Kind::Track)
+                    .take(MAX_URIS)
+                    .map(|item| item.uri)
+                    .collect();
+                api::play_uris(&uris)
+            }
+        };
+        self.play(body, item.uri);
+    }
+
+    fn play(&self, body: Value, fallback: String) {
+        let mut ready = false;
+        self.app(|_, app| ready = app.get_engine_state() == EngineState::Ready);
+        if ready {
+            let _ = self.control_jobs.send(Job::Play { body, fallback });
+        } else {
+            self.engine_unavailable();
+        }
+    }
+
+    fn play_view(&self, shuffle: bool) {
+        if shuffle && !self.command("set_shuffle", json!({ "enabled": true })) {
+            return;
+        }
+        let context = self.location.borrow().context.clone();
+        if let Some(uri) = context {
+            // El motor local no documenta artistas como reproducibles; la Web API sí.
+            if matches!(self.location.borrow().view, View::Artist(_)) {
+                return self.play(json!({ "context_uri": uri }), uri);
+            }
+            // Un contexto entero lo resuelve el motor local, sin pasar por la Web API.
+            if !self.player.borrow().active {
+                self.command("activate", Value::Null);
+            }
+            self.command("play", json!({ "uri": uri }));
+            return;
+        }
+        let count = self.rows.all().len();
+        if count > 0 {
+            let start = if shuffle { getrandom::u32().unwrap_or(0) as usize % count } else { 0 };
+            self.play_row(start);
+        }
+    }
+
+    fn enqueue(&self, index: usize) {
+        if let Some(item) = self.rows.get(index)
+            && self.command("add_to_queue", json!({ "uri": item.uri }))
+        {
+            self.notify(&format!("En la cola: {}", item.title));
+        }
+    }
+
+    fn play_pause(&self) {
+        let (playing, active) = {
+            let player = self.player.borrow();
+            (player.playing, player.active)
+        };
+        if !playing && !active {
+            self.command("activate", Value::Null);
+        }
+        self.command(if playing { "pause" } else { "play" }, Value::Null);
+    }
+
+    fn seek(&self, value: f32) {
+        let duration = self.player.borrow().duration_ms;
+        let target = (f64::from(value) * duration).round();
+        if duration > 0.0 && self.command("seek", json!({ "position_ms": target as u64 })) {
+            let mut player = self.player.borrow_mut();
+            player.position.position_ms = target;
+            player.position.timestamp_ms = now_ms();
+            drop(player);
+            self.tick();
+        }
+    }
+
+    fn set_volume(&self, value: f32) {
+        let volume = (value * 100.0).round() as u8;
+        self.app(|_, app| app.set_volume(value));
+        let previous = std::mem::replace(&mut self.config.borrow_mut().volume, volume);
+        if previous != volume {
+            self.engine.send("set_volume", json!({ "volume": volume }));
+        }
+    }
+
+    fn cycle_repeat(&self) {
+        let repeat = self.player.borrow().options.repeat.clone();
+        // El orden importa: primero se apaga un modo y recién después se prende el otro.
+        let (first, second, track, context) = match repeat.as_str() {
+            "context" => ("set_repeat_context", "set_repeat_track", true, false),
+            "track" => ("set_repeat_track", "set_repeat_context", false, false),
+            _ => ("set_repeat_track", "set_repeat_context", false, true),
+        };
+        for name in [first, second] {
+            let enabled = if name == "set_repeat_track" { track } else { context };
+            if !self.command(name, json!({ "enabled": enabled })) {
+                return;
+            }
+        }
+    }
+
+    fn toggle_saved(&self) {
+        let uri = self.player.borrow().uri.clone();
+        let mut saved = false;
+        self.app(|_, app| {
+            saved = !app.get_saved();
+            app.set_saved(saved);
+        });
+        self.cache.borrow_mut().remove(&View::Liked);
+        let _ = self.control_jobs.send(Job::SetSaved(uri, saved));
+    }
+
+    fn on_saved(&self, uri: &str, saved: bool) {
+        if self.player.borrow().uri == uri {
+            self.app(|_, app| app.set_saved(saved));
+        }
+    }
+
+    fn audio_changed(&self) {
+        self.app(|_, app| {
+            let mut config = self.config.borrow_mut();
+            config.exclusive = app.get_exclusive();
+            config.normalize = app.get_normalize();
+        });
+        self.config.borrow().save();
+        self.engine.restart(launch_options(&self.config.borrow()));
+        self.notify("Reiniciando el motor para aplicar el cambio…");
+    }
+
+    // --- Eventos del motor ---
+
+    fn on_engine(&self, event: Event) {
+        match event {
+            Event::Status(status) => self.on_status(status),
+            Event::Auth { logged_in, is_active } => {
+                self.player.borrow_mut().active = is_active;
+                let state = if logged_in { EngineState::Ready } else { EngineState::WaitingPair };
+                self.app(|_, app| app.set_engine_state(state));
+                if logged_in {
+                    self.engine.cmd("get_state");
+                    self.engine.cmd("get_queue");
+                }
+            }
+            Event::Playback(state) => {
+                self.set_track(&state.item);
+                {
+                    let mut player = self.player.borrow_mut();
+                    player.active = state.is_active;
+                    player.position = state.position;
+                }
+                self.set_volume_from_engine(state.volume);
+                self.set_options(state.options.clone());
+                self.set_status(&state.status);
+                let quality = state.audio_quality.label();
+                self.app(|_, app| app.set_quality(quality.as_str().into()));
+            }
+            Event::Track(item) => self.set_track(&item),
+            Event::PlayStatus(status) => self.set_status(&status),
+            Event::Volume(volume) => self.set_volume_from_engine(volume),
+            Event::Active(active) => self.player.borrow_mut().active = active,
+            Event::Options(options) => self.set_options(options),
+            Event::Position(position) => {
+                self.player.borrow_mut().position = position;
+                self.tick();
+            }
+            Event::Queue(upcoming) => self.queue.set(upcoming.into_iter().map(queue_item).collect()),
+            Event::Error(message) => self.notify(&format!("Motor: {message}")),
+        }
+    }
+
+    fn on_status(&self, status: Status) {
+        let (state, message) = match status {
+            Status::Missing => (EngineState::Missing, String::new()),
+            Status::NeedsKey => (EngineState::NeedsKey, String::new()),
+            Status::Starting => (EngineState::Starting, String::new()),
+            Status::Ready => (EngineState::WaitingPair, String::new()),
+            Status::Expired => (EngineState::Expired, String::new()),
+            Status::Failed(reason) => (EngineState::Failed, reason),
+        };
+        if state != EngineState::WaitingPair {
+            self.set_status("idle");
+        }
+        self.app(|_, app| {
+            app.set_engine_state(state);
+            app.set_engine_message(message.as_str().into());
+            if matches!(state, EngineState::Missing | EngineState::NeedsKey | EngineState::Expired | EngineState::Failed) {
+                app.set_page(Page::Setup);
+                app.set_expanded(false);
+            }
+        });
+    }
+
+    fn set_track(&self, item: &Entity) {
+        let changed = {
+            let mut player = self.player.borrow_mut();
+            player.duration_ms = item.decorations.playback.duration_ms;
+            player.cover = item.cover(&["default", "large"]).map(str::to_owned);
+            player.hero = item.cover(&["large", "xlarge", "default"]).map(str::to_owned);
+            std::mem::replace(&mut player.uri, item.uri.clone()) != item.uri
+        };
+        let creators = item.creators();
+        let show = item.decorations.parent.as_ref().map(|p| p.entity.name().to_owned()).unwrap_or_default();
+        self.app(|_, app| {
+            app.set_track_uri(item.uri.as_str().into());
+            app.set_track_title(item.name().into());
+            app.set_track_artist(if creators.is_empty() { show } else { creators }.as_str().into());
+            app.set_duration_ms(item.decorations.playback.duration_ms as f32);
+            if changed {
+                app.set_saved(false);
+            }
+        });
+        self.show_cover();
+        let mut logged_in = false;
+        self.app(|_, app| logged_in = app.get_logged_in());
+        if changed && logged_in && item.uri.starts_with("spotify:track:") {
+            let _ = self.control_jobs.send(Job::CheckSaved(item.uri.clone()));
+        }
+    }
+
+    fn show_cover(&self) {
+        let cover = self.player.borrow().cover.clone();
+        let (art, backdrop) = match cover {
+            Some(url) => {
+                let mut images = self.images.borrow_mut();
+                (images.get(&url, Style::Cover), images.get(&url, Style::Backdrop))
+            }
+            None => (None, Some(Image::default())),
+        };
+        self.app(|ui, app| {
+            app.set_track_art(art.unwrap_or_default());
+            // El fondo anterior queda hasta que llega el nuevo, para que no parpadee.
+            if let Some(backdrop) = backdrop
+                && backdrop != app.get_backdrop()
+            {
+                if let Some(pixels) = backdrop.to_rgb8() {
+                    ui.global::<Theme>().set_tint(crate::images::tint(&pixels));
+                    crate::window::tint_title_bar(ui, &pixels);
+                }
+                app.set_backdrop(backdrop);
+            }
+            // La versión grande solo se baja si se está viendo.
+            let hero = if app.get_expanded() { self.player.borrow().hero.clone() } else { None };
+            let hero = hero.and_then(|url| self.images.borrow_mut().get(&url, Style::Hero));
+            app.set_track_hero(hero.unwrap_or_default());
+        });
+    }
+
+    fn expand(&self, open: bool) {
+        self.app(|_, app| app.set_expanded(open));
+        if open {
+            self.show_cover();
+        }
+    }
+
+    fn set_status(&self, status: &str) {
+        let buffering = status == "buffering";
+        let playing = buffering || status == "playing";
+        self.player.borrow_mut().playing = playing;
+        self.app(|_, app| {
+            app.set_playing(playing);
+            app.set_buffering(buffering);
+        });
+        if playing {
+            // Un repintado por segundo alcanza para el tiempo y la barra.
+            self.ticker.start(TimerMode::Repeated, Duration::from_secs(1), || {
+                CONTROLLER.with(|cell| cell.get().map(|c| c.tick()));
+            });
+        } else {
+            self.ticker.stop();
+        }
+        self.tick();
+    }
+
+    fn tick(&self) {
+        let (position, duration) = {
+            let player = self.player.borrow();
+            (player.position.at(now_ms()), player.duration_ms)
+        };
+        self.app(|ui, app| {
+            if !ui.window().is_minimized() {
+                app.set_position_ms(position.min(duration) as f32);
+            }
+        });
+    }
+
+    fn set_volume_from_engine(&self, volume: f64) {
+        self.config.borrow_mut().volume = volume.clamp(0.0, 100.0) as u8;
+        self.app(|_, app| app.set_volume((volume / 100.0) as f32));
+    }
+
+    fn set_options(&self, options: Options) {
+        self.app(|_, app| {
+            app.set_shuffle(options.shuffle);
+            app.set_repeat(if options.repeat.is_empty() { "off" } else { &options.repeat }.into());
+        });
+        self.player.borrow_mut().options = options;
+    }
+}
+
+fn queue_item(entry: QueueEntry) -> Item {
+    let item = entry.item;
+    Item {
+        kind: Kind::Track,
+        title: item.name().to_owned(),
+        subtitle: item.creators(),
+        album: String::new(),
+        duration_ms: item.decorations.playback.duration_ms as u32,
+        position: 0,
+        thumb: item.cover(&["small"]).map(str::to_owned),
+        cover: None,
+        uri: item.uri,
+    }
+}
+
+/// Evita dos copias abiertas: compartirían la carpeta del motor y la segunda fallaría.
+pub fn only_instance() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = format!("SpotyJGX-{}", config::home().display())
+        .replace(['\\', '/'], "_")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: el nombre termina en cero; el handle queda abierto a propósito hasta que cierre el proceso.
+    unsafe {
+        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}

@@ -1,0 +1,167 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { App, EngineState } from "state.slint";
+import { Icon, TextButton, Field, Toggle } from "widgets.slint";
+
+component Step inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> done;
+    in property <bool> problem;
+    background: Theme.fill;
+    border-radius: 20px;
+    HorizontalLayout {
+        padding: 18px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: root.done ? Theme.success : transparent;
+                border-width: root.done ? 0px : 2px;
+                border-color: root.problem ? Theme.danger : Theme.text-dim;
+                if root.done: Icon {
+                    width: 14px;
+                    height: 14px;
+                    source: @image-url("icons/check.svg");
+                    tint: #ffffff;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            spacing: 6px;
+            Text { text: root.title; color: Theme.text; font-weight: 600; font-size: 14px; }
+            Text {
+                text: root.detail;
+                color: root.problem ? Theme.danger : Theme.text-dim;
+                wrap: word-wrap;
+            }
+            @children
+        }
+    }
+}
+
+export component SetupPage inherits ScrollView {
+    property <bool> has-engine: App.engine-state != EngineState.missing && App.engine-state != EngineState.expired;
+    property <bool> has-key: root.has-engine && App.engine-state != EngineState.needs-key
+        && App.engine-state != EngineState.failed && App.engine-state != EngineState.starting;
+    horizontal-scrollbar-policy: always-off;
+    VerticalLayout {
+        width: root.visible-width;
+        padding: 18px;
+        padding-bottom: 110px;
+        spacing: 10px;
+        alignment: start;
+        Text { text: "Ajustes"; color: Theme.text; font-family: Theme.display-font; font-size: 32px; font-weight: 700; letter-spacing: -0.7px; }
+        Text {
+            text: "Se configura una sola vez. La key y la sesión quedan guardadas en esta PC.";
+            color: Theme.text-dim;
+            wrap: word-wrap;
+        }
+        Rectangle { height: 6px; }
+        Step {
+            title: "Motor de audio";
+            done: root.has-engine;
+            problem: !root.has-engine;
+            detail: App.engine-state == EngineState.missing ? "Falta engine/soloist.exe. Bajalo de la página oficial de Spotify."
+                : App.engine-state == EngineState.expired ? "Esta versión de Soloist venció (duran 90 días). Bajá la nueva y reemplazá engine/soloist.exe."
+                : "Spotify Soloist, el motor oficial para uso personal.";
+            if !root.has-engine: HorizontalLayout {
+                padding-top: 6px;
+                alignment: start;
+                spacing: 8px;
+                TextButton { text: "Ir a la descarga"; primary: true; clicked => { App.open-downloads(); } }
+                TextButton { text: "Ya lo reemplacé"; clicked => { App.restart-engine(); } }
+            }
+        }
+        Step {
+            title: "Key de Soloist";
+            done: root.has-key;
+            problem: App.engine-state == EngineState.failed;
+            detail: App.engine-state == EngineState.failed ? App.engine-message
+                : App.engine-state == EngineState.starting ? "Iniciando el motor…"
+                : root.has-key ? "Guardada."
+                : "Generala en el dashboard, en \"Spotify Soloist API Key\". Después pegala en la consola que se abre y apretá Enter: no se ve mientras la pegás.";
+            HorizontalLayout {
+                padding-top: 6px;
+                alignment: start;
+                spacing: 8px;
+                if !root.has-key: TextButton { text: "Abrir dashboard"; clicked => { App.open-dashboard(); } }
+                if root.has-engine: TextButton {
+                    text: root.has-key ? "Cambiar key" : "Pegar key";
+                    primary: !root.has-key;
+                    clicked => { App.setup-key(); }
+                }
+                if App.engine-state == EngineState.failed: TextButton { text: "Reintentar"; clicked => { App.restart-engine(); } }
+            }
+        }
+        Step {
+            title: "Vincular tu cuenta";
+            done: App.engine-state == EngineState.ready;
+            detail: App.engine-state == EngineState.ready ? "Vinculado como \"" + App.device-name + "\"."
+                : "Abrí Spotify en el celular o en esta PC, en la misma red. Tocá el ícono de dispositivos y elegí \"" + App.device-name + "\". Si Windows pregunta por el firewall, permití redes privadas.";
+        }
+        Step {
+            title: "Biblioteca y búsqueda";
+            done: App.logged-in;
+            detail: App.logged-in ? "Conectada."
+                : App.logging-in ? "Aceptá el permiso en el navegador…"
+                : "Creá una app en el dashboard (Web API) con este Redirect URI exacto: http://127.0.0.1:8898/callback. Después pegá acá su Client ID.";
+            HorizontalLayout {
+                padding-top: 6px;
+                spacing: 8px;
+                client := Field {
+                    placeholder: "Client ID";
+                    text <=> App.client-id;
+                    accepted(text) => { App.login(text); }
+                }
+                TextButton {
+                    text: App.logged-in ? "Reconectar" : "Conectar";
+                    primary: !App.logged-in;
+                    enabled: !App.logging-in && client.text != "";
+                    clicked => { App.login(client.text); }
+                }
+                if !App.logged-in: TextButton { text: "Abrir dashboard"; clicked => { App.open-dashboard(); } }
+            }
+        }
+        Rectangle { height: 6px; }
+        Text { text: "Audio"; color: Theme.text; font-family: Theme.display-font; font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+        Rectangle {
+            background: Theme.fill;
+            border-radius: 20px;
+            VerticalLayout {
+                Toggle {
+                    title: "Salida exclusiva";
+                    detail: "Manda el audio directo a tu placa, sin pasar por el mezclador de Windows. Mientras suena, otras apps pueden quedarse sin sonido.";
+                    checked <=> App.exclusive;
+                    toggled => { App.audio-changed(); }
+                }
+                HorizontalLayout { height: 1px; padding-left: 16px; Rectangle { background: Theme.line; } }
+                Toggle {
+                    title: "Normalizar volumen";
+                    detail: "Empareja el volumen entre temas. Apagado respeta la dinámica original.";
+                    checked <=> App.normalize;
+                    toggled => { App.audio-changed(); }
+                }
+            }
+        }
+        Rectangle { height: 6px; }
+        Text { text: "Apariencia"; color: Theme.text; font-family: Theme.display-font; font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+        Rectangle {
+            background: Theme.fill;
+            border-radius: 20px;
+            VerticalLayout {
+                Toggle {
+                    title: "Modo liviano";
+                    detail: "Dibuja sin la placa de video y usa mucha menos memoria, pero sin el desenfoque del vidrio. Se aplica al volver a abrir la app.";
+                    checked <=> App.light-mode;
+                    toggled => { App.light-mode-changed(); }
+                }
+            }
+        }
+    }
+}

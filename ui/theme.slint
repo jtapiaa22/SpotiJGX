@@ -1,0 +1,40 @@
+// Todos los colores, materiales y curvas salen de acá.
+export global Theme {
+    // Los fija Rust: `glass` es falso en modo liviano y `tint` sale de la carátula.
+    in property <bool> glass: true;
+    in property <color> tint: #ffb86b;
+
+    out property <color> base: #08080b;
+    // Sin desenfoque los paneles van casi sólidos, para que el texto se lea igual.
+    out property <brush> panel: root.glass
+        ? @linear-gradient(180deg, #2c2c3466 0%, #16161c80 100%)
+        : @linear-gradient(180deg, #202026f2 0%, #17171cf2 100%);
+    out property <brush> floating: root.glass
+        ? @linear-gradient(180deg, #4a4a5470 0%, #24242c8c 100%)
+        : @linear-gradient(180deg, #2c2c33fa 0%, #222228fa 100%);
+    // Borde más claro arriba: la luz que toma el canto del vidrio.
+    out property <brush> edge: @linear-gradient(180deg, #ffffff45 0%, #ffffff14 35%, #ffffff0d 100%);
+    out property <length> blur: root.glass ? 28px : 0px;
+    out property <color> shadow: #00000073;
+
+    out property <color> fill: #ffffff14;
+    out property <color> fill-hover: #ffffff1f;
+    out property <color> fill-press: #ffffff2e;
+    out property <color> line: #ffffff1a;
+    out property <color> text: #ffffff;
+    out property <color> text-dim: #ffffffa6;
+    out property <color> on-light: #0b0b0d;
+    out property <color> danger: #ff9f95;
+    out property <color> success: #30d158;
+
+    out property <string> display-font: "Segoe UI Variable Display";
+    out property <length> gap: 10px;
+    out property <duration> press: 140ms;
+    out property <duration> quick: 180ms;
+    out property <duration> sheet: 420ms;
+}
+
+export global Motion {
+    // Curva de salida de la skill de Emil Kowalski: arranca rápido y frena suave.
+    out property <easing> ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}

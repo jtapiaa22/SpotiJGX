@@ -1,0 +1,147 @@
+//! Llena la interfaz con datos inventados y guarda capturas. No toca la red ni el motor.
+
+use crate::images::{Pixels, Style, process, tint};
+use crate::{App, EngineState, MainWindow, Page, Row, Theme};
+use slint::{ComponentHandle, Image, ModelRc, Timer, TimerMode, VecModel};
+use std::cell::Cell;
+use std::time::Duration;
+
+/// Carátula inventada: degradado con un par de círculos.
+fn picture(seed: u32, style: Style) -> Pixels {
+    let base = slint::Color::from_hsva((seed * 67 % 360) as f32, 0.75, 0.95, 1.0).to_argb_u8();
+    let other = slint::Color::from_hsva((seed * 67 % 360 + 70) as f32, 0.8, 0.45, 1.0).to_argb_u8();
+    let picture = image::RgbImage::from_fn(560, 560, |x, y| {
+        let (fx, fy) = (x as f32 / 560.0, y as f32 / 560.0);
+        let near = |cx: f32, cy: f32, r: f32| (fx - cx).hypot(fy - cy) < r;
+        let mut mix = (fx * 0.4 + fy * 0.6).clamp(0.0, 1.0);
+        if near(0.35 + (seed % 3) as f32 * 0.12, 0.42, 0.24) {
+            mix = 1.0 - mix;
+        }
+        let blend = |a: u8, b: u8| (f32::from(a) * (1.0 - mix) + f32::from(b) * mix) as u8;
+        image::Rgb([blend(base.red, other.red), blend(base.green, other.green), blend(base.blue, other.blue)])
+    });
+    process(&picture.into(), style)
+}
+
+fn art(seed: u32, style: Style) -> Image {
+    Image::from_rgb8(picture(seed, style))
+}
+
+fn rows(kind: &str, count: u32) -> ModelRc<Row> {
+    let titles = ["Marea baja", "Un nombre de canción bastante largo para comprobar cómo se recorta", "Neón", "Ruta 40"];
+    let style = if kind == "track" { Style::Thumb } else { Style::Cover };
+    let rows: Vec<Row> = (0..count)
+        .map(|i| Row {
+            kind: kind.into(),
+            uri: format!("demo:{i}").as_str().into(),
+            title: titles[i as usize % 4].into(),
+            subtitle: "Artista de prueba, Otra Voz".into(),
+            album: "Disco inventado".into(),
+            duration: "3:42".into(),
+            art: art(i, style),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn track(ui: &MainWindow, seed: u32) {
+    let app = ui.global::<App>();
+    app.set_track_art(art(seed, Style::Cover));
+    app.set_track_hero(art(seed, Style::Hero));
+    app.set_backdrop(art(seed, Style::Backdrop));
+    let backdrop = picture(seed, Style::Backdrop);
+    ui.global::<Theme>().set_tint(tint(&backdrop));
+    crate::window::tint_title_bar(ui, &backdrop);
+}
+
+/// Una playlist abierta con un tema sonando.
+fn playing(ui: &MainWindow) {
+    let app = ui.global::<App>();
+    app.set_page(Page::List);
+    app.set_logged_in(true);
+    app.set_engine_state(EngineState::Ready);
+    app.set_nav("demo:2".into());
+    app.set_header_kind("collection".into());
+    app.set_header_title("Para manejar de noche".into());
+    app.set_header_subtitle("Playlist inventada".into());
+    app.set_header_art(art(2, Style::Cover));
+    app.set_header_playable(true);
+    app.set_rows(rows("track", 60));
+    app.set_queue(rows("track", 12));
+    app.set_track_uri("demo:2".into());
+    app.set_track_title("Neón".into());
+    app.set_track_artist("Artista de prueba, Otra Voz".into());
+    track(ui, 4);
+    app.set_playing(true);
+    app.set_saved(true);
+    app.set_shuffle(true);
+    app.set_duration_ms(222_000.0);
+    app.set_position_ms(81_000.0);
+    app.set_volume(0.6);
+    app.set_quality("LOSSLESS 24-BIT".into());
+}
+
+pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
+    let folder = std::path::PathBuf::from(folder);
+    let app = ui.global::<App>();
+    app.set_playlists(rows("playlist", 16));
+    app.set_device_name("SpotyJGX".into());
+    app.set_engine_state(EngineState::NeedsKey);
+    let timer = Timer::default();
+    // `--demo medir`: deja un tema "sonando" para medir consumo, con el mismo avance de 1 s que la app.
+    if folder.ends_with("medir") {
+        playing(ui);
+        let weak = ui.as_weak();
+        timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            let ui = weak.unwrap();
+            let app = ui.global::<App>();
+            app.set_position_ms(app.get_position_ms() + 1000.0);
+        });
+        return ui.run();
+    }
+    std::fs::create_dir_all(&folder).expect("no se pudo crear la carpeta");
+    let step = Cell::new(0);
+    let weak = ui.as_weak();
+    // Cada paso espera a que terminen las animaciones del anterior.
+    timer.start(TimerMode::Repeated, Duration::from_millis(1100), move || {
+        let ui = weak.unwrap();
+        let app = ui.global::<App>();
+        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica"];
+        let current = step.get();
+        let started = std::time::Instant::now();
+        let shot = ui.window().take_snapshot().expect("sin captura");
+        eprintln!("{}: cuadro completo en {:?}", names[current], started.elapsed());
+        let file = folder.join(format!("{}.png", names[current]));
+        image::save_buffer(file, shot.as_bytes(), shot.width(), shot.height(), image::ColorType::Rgba8).expect("sin PNG");
+        match current {
+            0 => playing(&ui),
+            1 => {
+                app.set_nav("search".into());
+                app.set_header_kind("search".into());
+                app.set_header_playable(false);
+                app.set_query("noche".into());
+                app.set_search_kind("album".into());
+                app.set_rows(rows("album", 23));
+                app.set_queue_open(true);
+                app.set_notice("En la cola: Marea baja".into());
+                track(&ui, 9);
+            }
+            2 => app.set_expanded(true),
+            3 => app.set_playing(false),
+            4 => {
+                app.set_expanded(false);
+                app.set_notice("".into());
+                app.set_queue_open(false);
+                ui.window().set_size(slint::LogicalSize::new(900.0, 580.0));
+                app.set_header_kind("section".into());
+                app.set_header_title("Me gusta".into());
+                app.set_header_subtitle("1284 canciones".into());
+                app.set_header_playable(true);
+                app.set_rows(rows("track", 60));
+            }
+            _ => slint::quit_event_loop().expect("sin bucle de eventos"),
+        }
+        step.set(current + 1);
+    });
+    ui.run()
+}

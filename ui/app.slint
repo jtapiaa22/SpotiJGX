@@ -1,0 +1,104 @@
+import { Theme } from "theme.slint";
+import { App, Page, Row, EngineState } from "state.slint";
+import { Glass, Ambient } from "widgets.slint";
+import { Sidebar, LibraryPage, QueuePanel } from "library.slint";
+import { SetupPage } from "setup.slint";
+import { PlayerPill, NowPlaying } from "player.slint";
+
+export { App, Page, Row, EngineState, Theme }
+
+export component MainWindow inherits Window {
+    title: App.playing ? App.track-title + " · " + App.track-artist : "SpotyJGX";
+    icon: @image-url("icons/music.svg");
+    preferred-width: 1240px;
+    preferred-height: 780px;
+    min-width: 900px;
+    min-height: 580px;
+    background: Theme.base;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+    forward-focus: keys;
+    public function focus-search() { library.focus-search(); }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && App.expanded) { App.expand(false); return accept; }
+            if (event.modifiers.control && (event.text == "f" || event.text == "k")) { App.expand(false); App.open-nav("search"); return accept; }
+            if (event.modifiers.control && event.text == Key.RightArrow) { App.next(); return accept; }
+            if (event.modifiers.control && event.text == Key.LeftArrow) { App.previous(); return accept; }
+            if (event.modifiers.alt && event.text == Key.LeftArrow) { App.go-back(); return accept; }
+            if (event.text == " ") { App.play-pause(); return accept; }
+            reject
+        }
+        Ambient { width: 100%; height: 100%; source: App.backdrop; strength: 0.8; }
+        // Tapada por completo, la biblioteca deja de dibujarse.
+        Rectangle {
+            visible: now.shown < 0.999;
+            sidebar := Sidebar {
+                x: Theme.gap;
+                y: Theme.gap;
+                height: parent.height - 2 * Theme.gap;
+            }
+            content := Rectangle {
+                x: sidebar.x + sidebar.width + 4px;
+                y: 0;
+                width: parent.width - self.x;
+                height: parent.height;
+                clip: true;
+                library := LibraryPage {
+                    x: 0;
+                    // Con lugar de sobra, la cola corre el contenido en vez de taparlo.
+                    width: App.queue-open && parent.width > 860px ? parent.width - 306px : parent.width;
+                    height: 100%;
+                    visible: App.page == Page.list;
+                    leave-field => { keys.focus(); }
+                }
+                if App.page == Page.setup: SetupPage { width: 100%; height: 100%; }
+                queue := QueuePanel {
+                    property <float> shown: App.queue-open ? 1 : 0;
+                    animate shown { duration: Theme.sheet; easing: spring(0); }
+                    visible: self.shown > 0.001;
+                    width: 300px;
+                    x: parent.width - (self.width + Theme.gap) * self.shown;
+                    y: Theme.gap;
+                    height: pill.y - 2 * Theme.gap;
+                }
+                pill := PlayerPill {
+                    width: parent.width - 2 * Theme.gap - 4px;
+                    x: Theme.gap;
+                    y: parent.height - self.height - Theme.gap;
+                }
+                toast := Glass {
+                    property <float> shown: App.notice != "" ? 1 : 0;
+                    property <string> message;
+                    property <string> incoming: App.notice;
+                    // Conserva el texto mientras se va.
+                    changed incoming => { if (self.incoming != "") { self.message = self.incoming; } }
+                    animate shown { duration: 400ms; easing: spring(0); }
+                    floating: true;
+                    visible: self.shown > 0.001;
+                    opacity: self.shown.clamp(0, 1);
+                    border-radius: 20px;
+                    width: min(parent.width - 40px, label.preferred-width + 40px);
+                    height: 40px;
+                    y: pill.y - (self.height + 12px) * self.shown;
+                    label := Text {
+                        width: min(self.preferred-width, content.width - 80px);
+                        text: toast.message;
+                        color: Theme.text;
+                        font-weight: 500;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+        now := NowPlaying {
+            width: 100%;
+            height: 100%;
+            property <float> shown: App.expanded ? 1 : 0;
+            y: parent.height * (1 - self.shown);
+            visible: self.shown > 0.001;
+            animate shown { duration: Theme.sheet; easing: spring(0); }
+        }
+    }
+}
