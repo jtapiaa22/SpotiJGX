@@ -44,6 +44,10 @@ pub struct Config {
     pub exclusive: bool,
     /// Normalización de volumen de Spotify. Apagada deja la señal como viene.
     pub normalize: bool,
+    /// Salida elegida; vacía sigue a la predeterminada de Windows.
+    pub output: String,
+    /// Se guarda para poder nombrarla cuando está desconectada.
+    pub output_name: String,
     /// Dibuja por CPU: sin desenfoque, pero con mucha menos memoria.
     pub light_mode: bool,
     /// URI de las playlists fijadas, en el orden en que se muestran.
@@ -64,6 +68,8 @@ impl Default for Config {
             device_name: "SpotyJGX".into(),
             exclusive: false,
             normalize: false,
+            output: String::new(),
+            output_name: String::new(),
             light_mode: false,
             pinned: Vec::new(),
             volume: 60,

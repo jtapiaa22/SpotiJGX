@@ -28,6 +28,9 @@ Al cerrarla, la música sigue y la app queda junto al reloj. Para terminarla: cl
 
 - **Ir al artista o al álbum:** desde el menú de cada tema (clic derecho o los tres puntos), o tocando el título y los artistas en el reproductor grande.
 - **Cola:** un clic en un tema salta hasta él. El motor solo sabe pasar al siguiente, así que avanza de a uno; no permite quitar ni reordenar.
+- **Filtrar y ordenar:** arriba de cada lista. Primero termina de cargarla, así abarca todo. Tocar de nuevo el mismo orden lo invierte. Es solo para verla: no cambia nada en Spotify. Una lista ordenada se reproduce en ese orden, hasta 100 temas.
+- **Crear playlists:** con el **+** de la barra lateral, o desde **Agregar a una playlist**. Se crean privadas.
+- **Salida de audio:** en **Ajustes > Audio**. Si la elegida no está conectada al iniciar el motor, se usa la predeterminada de Windows.
 - **Aleatorio:** en "Me gusta" y "Más escuchado" sortea hasta 100 temas de toda la lista, no solo de lo que está a la vista.
 
 ## Mantenimiento
@@ -66,6 +69,7 @@ Prueba, compila, arma `dist/SpotyJGX-Setup.exe` y lo publica usando la variable 
 | `src/engine.rs` | Ejecuta Soloist y habla con su WebSocket |
 | `src/api.rs` | Inicio de sesión y Web API |
 | `src/controller.rs` | Une la interfaz con el motor y la API |
+| `src/audio.rs` | Salidas de audio conectadas |
 | `src/images.rs`, `src/rows.rs` | Carátulas y listas, cargadas según lo visible |
 | `src/lyrics.rs` | Búsqueda y tiempos de las letras |
 | `src/shell.rs` | Ícono junto al reloj, teclas multimedia y panel de Windows |

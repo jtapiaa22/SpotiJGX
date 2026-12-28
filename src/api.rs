@@ -585,6 +585,20 @@ impl Api {
         Ok(all)
     }
 
+    /// Crea una playlist privada y vacía.
+    pub fn create_playlist(&self, name: &str) -> Result<Item> {
+        let body = json!({ "name": name, "public": false });
+        let unexpected = |e: String| other(format!("Respuesta inesperada de Spotify: {e}"));
+        let mut raw: Value =
+            self.request("POST", "/me/playlists", Some(&body))?.read_json().map_err(|e| unexpected(e.to_string()))?;
+        // La documentación solo asegura el id. Fallar acá llevaría a crearla dos veces.
+        if let (true, Some(id)) = (raw["uri"].is_null(), raw["id"].as_str()) {
+            raw["uri"] = format!("spotify:playlist:{id}").into();
+        }
+        let created: Playlist = serde_json::from_value(raw).map_err(|e| unexpected(e.to_string()))?;
+        Ok(Item { editable: true, ..created.item() })
+    }
+
     /// Agrega al final. Devuelve `false` si el tema ya estaba: Spotify no lo controla y lo duplicaría.
     pub fn add_to_playlist(&self, id: &str, uri: &str) -> Result<bool> {
         let mut offset = Some(0);
@@ -851,6 +865,19 @@ mod tests {
         assert_eq!(sent(2), ("POST /playlists/P/items HTTP/1.1", json!({ "uris": ["nuevo"] })));
         assert_eq!(sent(3), ("DELETE /playlists/P/items HTTP/1.1", json!({ "items": [{ "uri": "nuevo" }] })));
         assert_eq!(sent(4), ("POST /playlists/P/items HTTP/1.1", json!({ "uris": ["nuevo"], "position": 4 })));
+    }
+
+    #[test]
+    fn crea_playlists_privadas_y_editables() {
+        let (api, server) = serve(vec![r#"{"uri":"spotify:playlist:7","name":"Nueva","images":null,"owner":{"id":"yo"}}"#,
+            r#"{"id":"8","name":"Sin URI"}"#]);
+        let created = api.create_playlist("Nueva").unwrap();
+        assert_eq!(api.create_playlist("Sin URI").unwrap().uri, "spotify:playlist:8");
+        assert!(created.editable && created.kind == Kind::Playlist);
+        assert_eq!((created.id(), created.title.as_str()), ("7", "Nueva"));
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].0, "POST /me/playlists HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&seen[0].1).unwrap(), json!({ "name": "Nueva", "public": false }));
     }
 
     #[test]

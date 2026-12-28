@@ -51,10 +51,13 @@ Write-Host ("Listo: {0} ({1:N1} MB)" -f $setup, ((Get-Item $setup).Length / 1MB)
 
 if ($Publish) {
     if (!$Notes) { $Notes = "SpotyJGX $version" }
+    # Desde un archivo: PowerShell corta los argumentos que tienen comillas.
+    $notesFile = Join-Path $env:TEMP "spotyjgx-$tag.md"
+    [IO.File]::WriteAllText($notesFile, $Notes, (New-Object Text.UTF8Encoding $false))
     $env:GH_TOKEN = $token
     try {
         Invoke-Step "Publicar $tag" {
-            gh release create $tag $setup $sum --repo jtapiaa22/SpotiJGX --target (git rev-parse HEAD) --title "SpotyJGX $version" --notes $Notes
+            gh release create $tag $setup $sum --repo jtapiaa22/SpotiJGX --target (git rev-parse HEAD) --title "SpotyJGX $version" --notes-file $notesFile
         }
-    } finally { Remove-Item Env:GH_TOKEN }
+    } finally { Remove-Item Env:GH_TOKEN, $notesFile }
 }

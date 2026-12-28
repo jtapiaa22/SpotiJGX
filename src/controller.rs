@@ -5,12 +5,13 @@ use crate::config::{self, Config};
 use crate::engine::{Engine, Entity, Event, LaunchOptions, Options, Position, QueueEntry, Status};
 use crate::images::{Failure, Images, Key, Pixels, Style};
 use crate::lyrics::{self, Lyrics, Song};
-use crate::rows::Rows;
+use crate::audio::{self, Output};
+use crate::rows::{Order, Rows, Sort};
 use crate::shell::{self, Action, Shell};
 use crate::update::{self, Release};
 use crate::{App, EngineState, MainWindow, Page, Theme};
 use serde_json::{Value, json};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -30,6 +31,8 @@ const MAX_URIS: usize = 100;
 const QUEUE_LENGTH: usize = 10;
 /// Con muchos invitados, el menú de un tema no entraría en la ventana.
 const MENU_ARTISTS: usize = 4;
+/// Pausa después de una página fallida, para no insistir con cada movimiento de la lista.
+const PAGE_PAUSE: Duration = Duration::from_secs(20);
 /// Lo que se espera a que el motor cambie de tema antes de dar por fallido un salto en la cola.
 const JUMP_PATIENCE: Duration = Duration::from_secs(4);
 
@@ -58,6 +61,8 @@ enum Job {
     Shuffle(View),
     ArtistPicture(String),
     Add { playlist: Item, item: Item },
+    /// Crea una playlist y, si se la pidió desde un tema, lo agrega.
+    Create { name: String, item: Option<Item> },
     Remove { playlist: String, item: Item },
     Restore(Removed),
 }
@@ -83,6 +88,7 @@ struct Location {
 struct Cached {
     items: Vec<Item>,
     next: Option<u32>,
+    total: u32,
     stored: Instant,
 }
 
@@ -134,13 +140,18 @@ pub struct Controller {
     location: RefCell<Location>,
     history: RefCell<Vec<Location>>,
     next: Cell<Option<u32>>,
+    /// Cuántos elementos tiene la lista en Spotify, cargados o no.
+    total: Cell<u32>,
     loading: Cell<bool>,
+    /// Cuándo falló la última página de esta lista.
+    failed: Cell<Option<Instant>>,
     generation: Arc<AtomicU64>,
     cache: RefCell<HashMap<View, Cached>>,
     player: RefCell<Player>,
     /// Tema para el que está abierto el selector de playlists.
     picked: RefCell<Option<Item>>,
     removed: RefCell<Option<Removed>>,
+    outputs: RefCell<Vec<Output>>,
     release: RefCell<Option<Release>>,
     /// Mientras se quita un tema no se piden más páginas: el corte entre ellas está por cambiar.
     editing: Cell<bool>,
@@ -177,11 +188,14 @@ pub fn start(ui: &MainWindow, config: Config, instance: &str) -> Rc<Controller> 
         location: RefCell::new(section("liked")),
         history: RefCell::default(),
         next: Cell::new(None),
+        total: Cell::new(0),
         loading: Cell::new(false),
+        failed: Cell::new(None),
         cache: RefCell::default(),
         player: RefCell::default(),
         picked: RefCell::default(),
         removed: RefCell::default(),
+        outputs: RefCell::default(),
         release: RefCell::default(),
         editing: Cell::new(false),
         library_jobs: spawn_worker(&api, &engine, &generation, &config.device_name),
@@ -210,6 +224,7 @@ fn launch_options(config: &Config) -> LaunchOptions {
         device_name: config.device_name.clone(),
         exclusive: config.exclusive,
         normalize: config.normalize,
+        output: config.output.clone(),
         volume: config.volume,
     }
 }
@@ -313,6 +328,13 @@ fn work(queue: &Receiver<Job>, api: &Api, engine: &Engine, current: &AtomicU64, 
                 let result = api.add_to_playlist(playlist.id(), &item.uri);
                 on_ui(move |c| c.on_added(&playlist, result));
             }
+            Job::Create { name, item } => match api.create_playlist(&name) {
+                Ok(playlist) => {
+                    let added = item.map(|item| api.insert_in_playlist(playlist.id(), &item.uri, None));
+                    on_ui(move |c| c.on_created(playlist, added));
+                }
+                Err(error) => on_ui(move |c| c.on_error(&error)),
+            },
             Job::Remove { playlist, item } => {
                 let result = api.remove_from_playlist(&playlist, &item.uri);
                 on_ui(move |c| c.on_removed(playlist, item, result));
@@ -411,6 +433,11 @@ impl Controller {
         on!(on_choose_playlist_for_row, |c, index| c.choose_playlist(c.rows.get(index as usize)));
         on!(on_choose_playlist_for_current, |c| c.choose_playlist(c.current_track()));
         on!(on_add_to_playlist, |c, index| c.add_to_playlist(index as usize));
+        on!(on_create_playlist, |c, name| c.create_playlist(name.trim()));
+        on!(on_new_playlist, |c| c.new_playlist());
+        on!(on_organize, |c| c.organize());
+        on!(on_refresh_outputs, |c| c.refresh_outputs());
+        on!(on_choose_output, |c, index| c.choose_output(index as usize));
         on!(on_remove_row, |c, index| c.remove_row(index as usize));
         on!(on_undo, |c| c.undo());
         on!(on_prepare_menu, |c, index| c.prepare_menu(index as usize));
@@ -641,10 +668,12 @@ impl Controller {
         let cached = self.cache.borrow_mut().remove(&view).filter(|c| c.stored.elapsed() < CACHE_LIFE);
         let idle = matches!(&view, View::Search(query, _) if query.is_empty());
         let pending = cached.is_none() && !idle;
-        let (items, next) = cached.map(|c| (c.items, c.next)).unwrap_or_default();
+        let (items, next, total) = cached.map(|c| (c.items, c.next, c.total)).unwrap_or_default();
+        self.total.set(total);
         self.rows.set(items);
         self.next.set(next);
         self.loading.set(pending);
+        self.failed.set(None);
         self.show_header(generation, idle);
         if pending {
             let _ = self.library_jobs.send(Job::Load { generation, view, offset: 0 });
@@ -672,6 +701,10 @@ impl Controller {
         let art = location.art.as_deref().and_then(|url| self.images.borrow_mut().get(url, Style::Cover));
         self.app(|_, app| {
             app.set_view_id(generation.to_string().as_str().into());
+            app.set_filter("".into());
+            app.set_sort("original".into());
+            app.set_sort_reversed(false);
+            app.set_list_status("".into());
             app.set_nav(nav.into());
             app.set_header_kind(kind.into());
             app.set_header_title(location.title.as_str().into());
@@ -699,12 +732,16 @@ impl Controller {
         let view = self.location.borrow().view.clone();
         // "Recientes" cambia con cada tema: no vale la pena guardarla.
         if view != View::Recent {
-            cache.insert(view, Cached { items, next: self.next.get(), stored: Instant::now() });
+            cache.insert(view, Cached { items, next: self.next.get(), total: self.total.get(), stored: Instant::now() });
         }
     }
 
+    fn paused(&self) -> bool {
+        self.failed.get().is_some_and(|when| when.elapsed() < PAGE_PAUSE)
+    }
+
     fn load_more(&self) {
-        if self.loading.get() || self.editing.get() {
+        if self.loading.get() || self.editing.get() || self.paused() {
             return;
         }
         if let Some(offset) = self.next.get() {
@@ -720,9 +757,11 @@ impl Controller {
             return;
         }
         self.loading.set(false);
+        self.failed.set(result.is_err().then(Instant::now));
         let empty = match result {
             Ok(page) => {
                 self.next.set(page.next);
+                self.total.set(page.total);
                 if page.total > 0 && self.location.borrow().context.is_none() {
                     let is_search = matches!(self.location.borrow().view, View::Search(..));
                     let noun = if self.location.borrow().view == View::Albums { "álbumes" } else { "canciones" };
@@ -734,7 +773,10 @@ impl Controller {
                 "No hay nada por acá.".to_owned()
             }
             Err(error) => {
-                self.next.set(None);
+                // Con parte de la lista a la vista, bajar por ella vuelve a intentarlo.
+                if self.rows.all().is_empty() {
+                    self.next.set(None);
+                }
                 self.on_error(&error);
                 error.to_string()
             }
@@ -742,6 +784,61 @@ impl Controller {
         self.app(|_, app| {
             app.set_loading(false);
             app.set_empty_text(empty.as_str().into());
+        });
+        if !self.rows.order().is_default() {
+            // Entraron filas en el medio: el menú abierto apuntaría a otro tema.
+            self.app(|_, app| app.set_menu_row(-1));
+            self.show_order();
+            self.load_more();
+        }
+    }
+
+    /// Filtra y ordena la lista abierta. Para que abarque todo, primero termina de cargarla.
+    fn organize(&self) {
+        let mut order = Order::default();
+        self.app(|_, app| {
+            app.set_menu_row(-1);
+            order = Order {
+                filter: app.get_filter().into(),
+                sort: match app.get_sort().as_str() {
+                    "title" => Sort::Title,
+                    "artist" => Sort::Artist,
+                    "duration" => Sort::Duration,
+                    _ => Sort::Original,
+                },
+                reversed: app.get_sort_reversed(),
+            };
+        });
+        let organized = !order.is_default();
+        self.rows.organize(order);
+        self.show_order();
+        if organized {
+            self.load_more();
+        }
+    }
+
+    fn show_order(&self) {
+        let failed = self.paused() && self.next.get().is_some();
+        let order = self.rows.order();
+        let (shown, loaded) = (self.rows.row_count(), self.rows.all().len());
+        let filtering = !order.filter.trim().is_empty();
+        let status = if order.is_default() {
+            String::new()
+        } else if failed {
+            format!("Solo {loaded} de {}", self.total.get())
+        } else if self.next.get().is_some() {
+            format!("Cargando {loaded} de {}…", self.total.get())
+        } else if filtering {
+            format!("{shown} {}", if shown == 1 { "resultado" } else { "resultados" })
+        } else {
+            String::new()
+        };
+        self.app(|_, app| {
+            app.set_list_status(status.as_str().into());
+            if filtering && loaded > 0 {
+                let searching = self.next.get().is_some() && !failed;
+                app.set_empty_text(if searching { "Buscando en el resto de la lista…" } else { "Nada coincide con el filtro." }.into());
+            }
         });
     }
 
@@ -1042,9 +1139,6 @@ impl Controller {
 
     fn choose_playlist(&self, item: Option<Item>) {
         let Some(item) = item else { return };
-        if self.own_playlists.all().is_empty() {
-            return self.notify("No tenés playlists propias para agregarle temas.");
-        }
         self.app(|_, app| {
             app.set_picker_title(item.title.as_str().into());
             app.set_picker_open(true);
@@ -1057,6 +1151,35 @@ impl Controller {
         let picked = self.picked.borrow_mut().take();
         if let (Some(playlist), Some(item)) = (self.own_playlists.get(index), picked) {
             let _ = self.control_jobs.send(Job::Add { playlist, item });
+        }
+    }
+
+    fn new_playlist(&self) {
+        *self.picked.borrow_mut() = None;
+        self.app(|_, app| {
+            app.set_picker_title("".into());
+            app.set_picker_open(true);
+        });
+    }
+
+    fn create_playlist(&self, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        self.app(|_, app| app.set_picker_open(false));
+        let item = self.picked.borrow_mut().take();
+        let _ = self.control_jobs.send(Job::Create { name: name.to_owned(), item });
+    }
+
+    fn on_created(&self, playlist: Item, added: Option<api::Result<()>>) {
+        let title = playlist.title.clone();
+        let mut all = self.library.borrow().clone();
+        all.insert(0, playlist);
+        self.set_playlists(all);
+        match added {
+            None => self.notify(&format!("Creaste {title}")),
+            Some(Ok(())) => self.notify(&format!("Creaste {title} con este tema")),
+            Some(Err(error)) => self.notify(&format!("Creaste {title}, pero el tema no se pudo agregar: {error}")),
         }
     }
 
@@ -1091,6 +1214,11 @@ impl Controller {
         if self.location.borrow().view == view {
             positions = self.rows.remove(&item.uri);
             self.next.set(self.next.get().map(|next| next - positions.len() as u32));
+            self.total.set(self.total.get().saturating_sub(positions.len() as u32));
+            if !self.rows.order().is_default() {
+                self.show_order();
+                self.load_more();
+            }
         } else {
             self.cache.borrow_mut().remove(&view);
         }
@@ -1150,19 +1278,28 @@ impl Controller {
 
     fn play_row(&self, index: usize) {
         let Some(item) = self.rows.get(index) else { return };
-        let location = self.location.borrow();
-        let body = match (&location.view, &location.context) {
-            (View::Playlist(_) | View::Album(_), Some(context)) => api::play_context(context, item.position),
-            _ => {
-                let uris: Vec<String> = (self.rows.all().into_iter().skip(index))
-                    .filter(|item| item.kind == Kind::Track)
-                    .take(MAX_URIS)
-                    .map(|item| item.uri)
-                    .collect();
-                api::play_uris(&uris)
+        let location = self.location.borrow().clone();
+        match (&location.view, &location.context) {
+            // Spotify solo conoce el orden original.
+            (View::Playlist(_) | View::Album(_), Some(context)) if !self.rows.order().is_sorted() => {
+                self.play(api::play_context(context, item.position), item.uri);
             }
-        };
-        self.play(body, item.uri);
+            _ => self.play_list(self.rows.following(index)),
+        }
+    }
+
+    /// Reproduce temas sueltos, en el orden en que vienen.
+    fn play_list(&self, items: Vec<Item>) {
+        let uris: Vec<String> = (items.into_iter())
+            // Spotify rechaza el pedido entero si hay un archivo local.
+            .filter(|item| item.kind == Kind::Track && !item.uri.starts_with("spotify:local:"))
+            .take(MAX_URIS)
+            .map(|item| item.uri)
+            .collect();
+        match uris.first() {
+            Some(first) => self.play(api::play_uris(&uris), first.clone()),
+            None => self.notify("Acá no hay temas que se puedan reproducir."),
+        }
     }
 
     fn play(&self, body: Value, fallback: String) {
@@ -1185,9 +1322,11 @@ impl Controller {
             return;
         }
         let context = self.location.borrow().context.clone();
-        if let Some(uri) = context {
+        let is_artist = matches!(self.location.borrow().view, View::Artist(_));
+        let as_shown = !shuffle && !is_artist && self.rows.order().is_sorted();
+        if let Some(uri) = context.filter(|_| !as_shown) {
             // El motor local no documenta artistas como reproducibles; la Web API sí.
-            if matches!(self.location.borrow().view, View::Artist(_)) {
+            if is_artist {
                 return self.play(json!({ "context_uri": uri }), uri);
             }
             self.play_whole(&uri);
@@ -1198,7 +1337,7 @@ impl Controller {
             return;
         }
         if !shuffle {
-            self.play_row(0);
+            self.play_list(self.rows.ordered());
         } else if self.next.get().is_some() {
             self.notify("Mezclando toda la lista…");
             self.play_job(Job::Shuffle(self.location.borrow().view.clone()));
@@ -1368,6 +1507,60 @@ impl Controller {
         self.notify("Reiniciando el motor para aplicar el cambio…");
     }
 
+    fn refresh_outputs(&self) {
+        std::thread::spawn(|| {
+            let outputs = audio::outputs();
+            on_ui(move |c| match outputs {
+                Ok(outputs) => {
+                    *c.outputs.borrow_mut() = outputs;
+                    c.show_outputs();
+                }
+                Err(error) => c.notify(&format!("No se pudieron ver las salidas de audio: {error}")),
+            });
+        });
+    }
+
+    /// La primera es la predeterminada. Si la elegida está desconectada, va al final.
+    fn show_outputs(&self) {
+        let config = self.config.borrow();
+        let outputs = self.outputs.borrow();
+        let mut names: Vec<SharedString> = vec!["Predeterminada de Windows".into()];
+        names.extend(outputs.iter().map(|output| SharedString::from(output.name.as_str())));
+        let current = if config.output.is_empty() {
+            0
+        } else if let Some(index) = outputs.iter().position(|output| output.id == config.output) {
+            index + 1
+        } else {
+            names.push(format!("{} (desconectada)", config.output_name).as_str().into());
+            names.len() - 1
+        };
+        self.app(|_, app| {
+            app.set_outputs(ModelRc::new(VecModel::from(names)));
+            app.set_output(current as i32);
+        });
+    }
+
+    fn choose_output(&self, index: usize) {
+        let chosen = match index.checked_sub(1) {
+            None => Output { id: String::new(), name: String::new() },
+            Some(index) => match self.outputs.borrow().get(index) {
+                Some(output) => output.clone(),
+                // La desconectada, que ya era la elegida.
+                None => return,
+            },
+        };
+        if self.config.borrow().output == chosen.id {
+            return;
+        }
+        {
+            let mut config = self.config.borrow_mut();
+            config.output = chosen.id;
+            config.output_name = chosen.name;
+        }
+        self.show_outputs();
+        self.audio_changed();
+    }
+
     // --- Eventos del motor ---
 
     fn on_engine(&self, event: Event) {
@@ -1418,6 +1611,10 @@ impl Controller {
                 let message = "Spotify rechazó la key de Soloist. Generá una nueva con la misma cuenta Premium y cargala con \"Cambiar key\".";
                 self.app(|_, app| app.set_engine_message(message.into()));
                 self.notify("Spotify rechazó la key de Soloist.");
+            }
+            Event::OutputMissing => {
+                let name = self.config.borrow().output_name.clone();
+                self.notify(&format!("{name} no está conectada: se usa la salida predeterminada de Windows."));
             }
             Event::Error(message) => self.notify(&format!("Motor: {message}")),
         }

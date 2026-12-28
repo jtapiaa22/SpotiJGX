@@ -116,6 +116,13 @@ export component MainWindow inherits Window {
             animate shown { duration: Theme.sheet; easing: spring(0); }
         }
         TrackMenu { width: 100%; height: 100%; }
-        PlaylistPicker { width: 100%; height: 100%; }
+        PlaylistPicker {
+            property <bool> open: App.picker-open;
+            width: 100%;
+            height: 100%;
+            leave-field => { keys.focus(); }
+            // Al cerrarse, el teclado vuelve a manejar la app y no un campo oculto.
+            changed open => { if (!self.open) { keys.focus(); } }
+        }
     }
 }

@@ -33,13 +33,18 @@ export global App {
     in property <bool> can-undo;
     in property <bool> view-editable;      // la playlist abierta es propia
 
+    in-out property <string> filter;       // solo sobre la lista abierta
+    in-out property <string> sort: "original";   // original | title | artist | duration
+    in-out property <bool> sort-reversed;
+    in property <string> list-status;      // cuánto falta cargar o cuántos coinciden
+
     in-out property <int> menu-row: -1;    // fila con el menú abierto
     in-out property <length> menu-x;
     in-out property <length> menu-y;
     in property <[string]> menu-artists;   // a los que se puede ir desde la fila del menú
     in property <bool> menu-album;
     in-out property <bool> picker-open;
-    in property <string> picker-title;
+    in property <string> picker-title;     // vacío para crear una playlist sin tema
 
     in-out property <string> query;
     in-out property <string> search-kind: "track";
@@ -81,6 +86,8 @@ export global App {
     in-out property <string> client-id;
     in-out property <bool> exclusive;
     in-out property <bool> normalize;
+    in property <[string]> outputs;        // la primera es la predeterminada de Windows
+    in property <int> output;
     in-out property <bool> light-mode;
     in-out property <bool> background;     // sigue sonando al cerrar la ventana
 
@@ -101,6 +108,11 @@ export global App {
     callback choose-playlist-for-row(int);
     callback choose-playlist-for-current();
     callback add-to-playlist(int);
+    callback new-playlist();
+    callback create-playlist(string);
+    callback organize();
+    callback refresh-outputs();
+    callback choose-output(int);
     callback remove-row(int);
     callback undo();
     callback prepare-menu(int);

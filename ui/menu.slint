@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Motion } from "theme.slint";
 import { App } from "state.slint";
-import { Icon, IconButton, Art, Glass } from "widgets.slint";
+import { Icon, IconButton, Art, Glass, Field, TextButton } from "widgets.slint";
 
 component MenuItem inherits Rectangle {
     in property <image> icon;
@@ -68,7 +68,13 @@ export component TrackMenu inherits Rectangle {
 
 // Hoja para elegir la playlist. Oscurece el fondo porque pide una decisión.
 export component PlaylistPicker inherits Rectangle {
+    callback leave-field();
+    property <bool> open: App.picker-open;
     property <float> shown: App.picker-open ? 1 : 0;
+    // Conserva el modo mientras se va. Sin tema, solo sirve para crear una playlist.
+    property <bool> adding: true;
+    function create() { if (name.text != "") { App.create-playlist(name.text); } }
+    changed open => { if (self.open) { root.adding = App.picker-title != ""; name.text = ""; if (!root.adding) { name.activate(); } } }
     animate shown { duration: 320ms; easing: spring(0); }
     visible: self.shown > 0.01;
     Rectangle { background: #000000; opacity: 0.5 * root.shown; }
@@ -76,7 +82,7 @@ export component PlaylistPicker inherits Rectangle {
     Glass {
         floating: true;
         width: 380px;
-        height: min(root.height - 80px, 96px + App.own-playlists.length * 54px);
+        height: min(root.height - 80px, root.adding ? 148px + App.own-playlists.length * 54px : 134px);
         y: (root.height - self.height) / 2 + 24px * (1 - root.shown);
         opacity: root.shown.clamp(0, 1);
         TouchArea { }
@@ -91,12 +97,22 @@ export component PlaylistPicker inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 2px;
-                    Text { text: "Agregar a una playlist"; color: Theme.text; font-family: Theme.display-font; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
-                    Text { text: App.picker-title; color: Theme.text-dim; font-size: 12px; overflow: elide; }
+                    Text { text: root.adding ? "Agregar a una playlist" : "Nueva playlist"; color: Theme.text; font-family: Theme.display-font; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+                    if root.adding: Text { text: App.picker-title; color: Theme.text-dim; font-size: 12px; overflow: elide; }
                 }
                 IconButton { background: Theme.fill; icon: @image-url("icons/down.svg"); label: "Cerrar"; clicked => { App.picker-open = false; } }
             }
-            ListView {
+            HorizontalLayout {
+                height: 40px;
+                spacing: 8px;
+                name := Field {
+                    placeholder: root.adding ? "Crear una nueva" : "Nombre";
+                    accepted => { root.create(); }
+                    cancelled => { App.picker-open = false; root.leave-field(); }
+                }
+                VerticalLayout { alignment: center; TextButton { text: "Crear"; enabled: name.text != ""; clicked => { root.create(); } } }
+            }
+            if root.adding: ListView {
                 vertical-stretch: 1;
                 for row[index] in App.own-playlists: Rectangle {
                     height: 54px;

@@ -50,7 +50,8 @@ export component Sidebar inherits Glass {
             height: 36px;
             padding-left: 11px;
             padding-top: 12px;
-            Text { text: "Playlists"; color: Theme.text-dim; font-size: 12px; font-weight: 600; }
+            Text { text: "Playlists"; color: Theme.text-dim; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+            if App.logged-in: IconButton { width: 24px; height: 24px; icon-size: 16px; icon: @image-url("icons/plus.svg"); label: "Nueva playlist"; clicked => { App.new-playlist(); } }
         }
         ListView {
             vertical-stretch: 1;
@@ -234,6 +235,9 @@ component Card inherits Rectangle {
 export component LibraryPage inherits Rectangle {
     callback leave-field();
     public function focus-search() { field.activate(); }
+    pure function sort-label(kind: string, name: string) -> string {
+        App.sort == kind && (kind != "original" || App.sort-reversed) ? name + (App.sort-reversed ? " ↓" : " ↑") : name
+    }
     function run-search() { App.search(App.query, App.search-kind); }
     // Espacio al final para que la cápsula del reproductor no tape lo último.
     property <length> tail: 104px;
@@ -324,6 +328,38 @@ export component LibraryPage inherits Rectangle {
                 current: App.search-kind == "album" ? 1 : App.search-kind == "artist" ? 2 : App.search-kind == "playlist" ? 3 : 0;
                 selected(index) => { App.search-kind = self.kinds[index]; root.run-search(); }
             }
+        }
+        if App.header-kind != "search": HorizontalLayout {
+            height: 36px;
+            padding-right: 6px;
+            spacing: 10px;
+            Field {
+                height: 36px;
+                border-radius: 12px;
+                min-width: 150px;
+                max-width: 300px;
+                icon: @image-url("icons/search.svg");
+                placeholder: "Filtrar esta lista";
+                text <=> App.filter;
+                edited => { App.organize(); }
+                accepted => { root.leave-field(); }
+                cancelled => { App.filter = ""; App.organize(); root.leave-field(); }
+            }
+            Segmented {
+                property <bool> songs: App.rows.length == 0 || App.rows[0].kind == "track";
+                property <[string]> kinds: ["original", "title", "artist", "duration"];
+                width: self.songs ? 344px : 258px;
+                options: self.songs ? [root.sort-label("original", "Original"), root.sort-label("title", "Título"), root.sort-label("artist", "Artista"), root.sort-label("duration", "Duración")]
+                    : [root.sort-label("original", "Original"), root.sort-label("title", "Título"), root.sort-label("artist", "Artista")];
+                current: App.sort == "title" ? 1 : App.sort == "artist" ? 2 : App.sort == "duration" ? 3 : 0;
+                // Elegir el que ya está puesto da vuelta el orden.
+                selected(index) => {
+                    App.sort-reversed = App.sort == self.kinds[index] && !App.sort-reversed;
+                    App.sort = self.kinds[index];
+                    App.organize();
+                }
+            }
+            Text { text: root.width > 720px ? App.list-status : ""; color: Theme.text-dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
         }
         Rectangle {
             vertical-stretch: 1;

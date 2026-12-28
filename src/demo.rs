@@ -114,7 +114,7 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
     timer.start(TimerMode::Repeated, Duration::from_millis(1100), move || {
         let ui = weak.unwrap();
         let app = ui.global::<App>();
-        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica", "7-menu", "8-selector", "9-letra-chica", "10-letra"];
+        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica", "7-menu", "8-selector", "9-letra-chica", "10-letra", "11-filtro", "12-nueva", "13-audio"];
         let current = step.get();
         let started = std::time::Instant::now();
         let shot = ui.window().take_snapshot().expect("sin captura");
@@ -184,6 +184,26 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
                 app.set_lyric_line(4);
             }
             8 => ui.window().set_size(slint::LogicalSize::new(1240.0, 780.0)),
+            9 => {
+                app.set_expanded(false);
+                app.set_header_kind("collection".into());
+                app.set_filter("neón".into());
+                app.set_sort("title".into());
+                app.set_list_status("Cargando 350 de 1284…".into());
+            }
+            10 => {
+                app.set_picker_title("".into());
+                app.set_picker_open(true);
+            }
+            11 => {
+                app.set_picker_open(false);
+                app.set_page(Page::Setup);
+                let outputs = ["Predeterminada de Windows", "Parlantes (Realtek Audio)", "Auriculares (DAC USB)"];
+                let outputs: Vec<slint::SharedString> = outputs.map(Into::into).into();
+                app.set_outputs(ModelRc::new(VecModel::from(outputs)));
+                app.set_output(2);
+                ui.window().set_size(slint::LogicalSize::new(1000.0, 1400.0));
+            }
             _ => slint::quit_event_loop().expect("sin bucle de eventos"),
         }
         step.set(current + 1);

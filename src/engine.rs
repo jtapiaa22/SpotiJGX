@@ -177,6 +177,8 @@ pub enum Event {
     Error(String),
     /// Spotify no aceptó la vinculación; solo se sabe por el registro del motor.
     LoginRejected,
+    /// La salida elegida no está: se usa la predeterminada.
+    OutputMissing,
     /// Días que le quedan a esta versión del motor.
     Expires(u32),
 }
@@ -211,6 +213,8 @@ pub struct LaunchOptions {
     pub device_name: String,
     pub exclusive: bool,
     pub normalize: bool,
+    /// Identificador de la salida; vacío sigue a la predeterminada de Windows.
+    pub output: String,
     pub volume: u8,
 }
 
@@ -416,6 +420,14 @@ fn run_once(shared: &Arc<Shared>, job: &Job) -> Status {
         .creation_flags(CREATE_NO_WINDOW);
     if options.exclusive {
         command.arg("--exclusive");
+    }
+    if !options.output.is_empty() {
+        // No está documentado qué hace el motor con una salida desconectada, así que no se la pasa.
+        if crate::audio::outputs().is_ok_and(|all| all.iter().any(|output| output.id == options.output)) {
+            command.args(["--audio-device", &options.output]);
+        } else {
+            (shared.emit)(Event::OutputMissing);
+        }
     }
     let mut child = match command.spawn() {
         Ok(child) => child,

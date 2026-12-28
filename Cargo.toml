@@ -1,6 +1,6 @@
 [package]
 name = "spotyjgx"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
@@ -21,8 +21,8 @@ getrandom = "0.3"
 open = "5"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-# Ya viene con Slint; solo aporta los controles multimedia, que no están en windows-sys.
-windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
+# Ya viene con Slint; aporta los controles multimedia y las salidas de audio, que no están en windows-sys.
+windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Shell_PropertiesSystem"] }
 
 [build-dependencies]
 slint-build = "1.19"
