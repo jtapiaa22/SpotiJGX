@@ -1,12 +1,15 @@
 //! Carátulas: descarga en segundo plano, reducción al tamaño justo y caché acotada en memoria.
 
 use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Imágenes que se conservan. Alcanza para varias pantallas y ocupa pocos MB.
 const CAPACITY: usize = 120;
+/// Reintentos de una descarga cortada, cada uno con el doble de espera: unos 8 minutos en total.
+const RETRIES: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -26,15 +29,24 @@ pub enum Style {
 
 pub type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Sin conexión o el servidor está con problemas: vale la pena reintentar.
+    Temporary,
+    /// La imagen no existe o no se entiende.
+    Permanent,
+}
+
 pub struct Images {
     ready: HashMap<Key, (Image, u64)>,
-    pending: HashSet<Key>,
+    /// Pedidas y todavía sin llegar, con los intentos que ya fallaron.
+    pending: HashMap<Key, u32>,
     clock: u64,
     jobs: Sender<Key>,
 }
 
 impl Images {
-    pub fn new(done: impl Fn(Key, Option<Pixels>) + Send + Sync + 'static) -> Self {
+    pub fn new(done: impl Fn(Key, Result<Pixels, Failure>) + Send + Sync + 'static) -> Self {
         let (jobs, queue) = channel::<Key>();
         let queue = Arc::new(Mutex::new(queue));
         let done = Arc::new(done);
@@ -49,7 +61,7 @@ impl Images {
                 }
             });
         }
-        Self { ready: HashMap::new(), pending: HashSet::new(), clock: 0, jobs }
+        Self { ready: HashMap::new(), pending: HashMap::new(), clock: 0, jobs }
     }
 
     /// Devuelve la imagen si ya está; si no, la pide y avisa por `done` cuando llegue.
@@ -64,15 +76,34 @@ impl Images {
             *used = self.clock;
             return Some(image.clone());
         }
-        if self.pending.insert(key.clone()) {
+        if !self.pending.contains_key(&key) {
+            self.pending.insert(key.clone(), 0);
             let _ = self.jobs.send(key);
         }
         None
     }
 
-    /// Guarda el resultado. Si falló queda como pendiente, para no reintentar en cada repintado.
-    pub fn finish(&mut self, key: Key, pixels: Option<Pixels>) {
-        let Some(pixels) = pixels else { return };
+    /// Anota una descarga fallida y dice cuánto esperar antes de `retry`. Mientras tanto queda
+    /// pendiente, para no volver a pedirla en cada repintado.
+    pub fn fail(&mut self, key: &Key, failure: Failure) -> Option<Duration> {
+        if failure == Failure::Permanent {
+            return None;
+        }
+        let failed = self.pending.get_mut(key)?;
+        *failed += 1;
+        if *failed > RETRIES {
+            // Se pedirá de nuevo la próxima vez que aparezca en pantalla.
+            self.pending.remove(key);
+            return None;
+        }
+        Some(Duration::from_secs(1 << *failed))
+    }
+
+    pub fn retry(&self, key: Key) {
+        let _ = self.jobs.send(key);
+    }
+
+    pub fn finish(&mut self, key: Key, pixels: Pixels) {
         self.pending.remove(&key);
         if key.style == Style::Hero {
             self.ready.retain(|key, _| key.style != Style::Hero);
@@ -85,13 +116,17 @@ impl Images {
     }
 }
 
-fn load(http: &ureq::Agent, key: &Key) -> Option<Pixels> {
-    let mut response = http.get(&key.url).call().ok()?;
-    if !response.status().is_success() {
-        return None;
+fn load(http: &ureq::Agent, key: &Key) -> Result<Pixels, Failure> {
+    let mut response = http.get(&key.url).call().map_err(|_| Failure::Temporary)?;
+    let status = response.status();
+    if !status.is_success() {
+        let temporary = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+        return Err(if temporary { Failure::Temporary } else { Failure::Permanent });
     }
-    let bytes = response.body_mut().with_config().limit(8 * 1024 * 1024).read_to_vec().ok()?;
-    Some(process(&image::load_from_memory(&bytes).ok()?, key.style))
+    let body = response.body_mut().with_config().limit(8 * 1024 * 1024).read_to_vec();
+    let bytes = body.map_err(|_| Failure::Temporary)?;
+    let picture = image::load_from_memory(&bytes).map_err(|_| Failure::Permanent)?;
+    Ok(process(&picture, key.style))
 }
 
 pub fn process(source: &image::DynamicImage, style: Style) -> Pixels {
@@ -141,6 +176,21 @@ mod tests {
 
     fn flat(r: u8, g: u8, b: u8) -> Pixels {
         SharedPixelBuffer::clone_from_slice(&[r, g, b].repeat(4), 2, 2)
+    }
+
+    #[test]
+    fn reintenta_cortes_pero_no_imagenes_rotas() {
+        let mut images = Images::new(|_, _| {});
+        let key = |url: &str| Key { url: url.into(), style: Style::Thumb };
+        let (cut, broken) = (key("a"), key("b"));
+        images.pending.insert(cut.clone(), 0);
+        images.pending.insert(broken.clone(), 0);
+        let waits: Vec<u64> =
+            std::iter::from_fn(|| images.fail(&cut, Failure::Temporary)).map(|wait| wait.as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 64, 128, 256]);
+        assert!(!images.pending.contains_key(&cut), "tiene que poder pedirse otra vez");
+        assert_eq!(images.fail(&broken, Failure::Permanent), None);
+        assert!(images.pending.contains_key(&broken), "no se vuelve a pedir");
     }
 
     #[test]

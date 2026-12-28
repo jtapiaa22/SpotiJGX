@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const API: &str = "https://api.spotify.com/v1";
+/// Páginas de 50 que se sortean para el aleatorio: alcanzan para llenar la cola sin gastar mucha cuota.
+const SAMPLE_PAGES: usize = 4;
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 /// Debe figurar tal cual en el dashboard. Con PKCE, Spotify acepta otro puerto si este está ocupado.
 pub const REDIRECT_PORT: u16 = 8898;
@@ -62,6 +64,13 @@ impl Kind {
     }
 }
 
+/// Artista o álbum al que se puede ir desde un tema.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub name: String,
+    pub uri: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub kind: Kind,
@@ -69,6 +78,10 @@ pub struct Item {
     pub title: String,
     pub subtitle: String,
     pub album: String,
+    /// Vacío si no se sabe o si es un podcast.
+    pub album_uri: String,
+    /// Solo los que tienen página propia en Spotify.
+    pub artists: Vec<Link>,
     pub duration_ms: u32,
     /// Posición real dentro del álbum o la playlist, contando los ítems que no se muestran.
     pub position: u32,
@@ -124,6 +137,7 @@ struct Picture {
 #[derive(Deserialize)]
 struct Named {
     name: Option<String>,
+    uri: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -141,8 +155,8 @@ struct Track {
 
 #[derive(Deserialize)]
 struct Album {
-    #[serde(default)]
-    uri: String,
+    /// Los archivos locales no tienen.
+    uri: Option<String>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -196,6 +210,13 @@ fn join(names: &[Named]) -> String {
     names.join(", ")
 }
 
+fn links(names: Vec<Named>) -> Vec<Link> {
+    (names.into_iter())
+        .filter_map(|n| Some(Link { name: n.name?, uri: n.uri? }))
+        .filter(|link| link.uri.starts_with("spotify:artist:"))
+        .collect()
+}
+
 /// Elige miniatura (la más chica que alcance) y carátula mediana, para no bajar imágenes de más.
 fn pictures(images: Option<Vec<Picture>>) -> (Option<String>, Option<String>) {
     let mut images = images.unwrap_or_default();
@@ -208,6 +229,7 @@ fn pictures(images: Option<Vec<Picture>>) -> (Option<String>, Option<String>) {
 
 impl Track {
     fn item(self, position: u32) -> Item {
+        let album_uri = self.album.as_ref().and_then(|a| a.uri.clone()).unwrap_or_default();
         let source = self.album.or(self.show);
         let (album, images) = source.map(|a| (a.name, a.images)).unwrap_or_default();
         let (thumb, cover) = pictures(images);
@@ -217,6 +239,8 @@ impl Track {
             title: self.name,
             subtitle: join(&self.artists),
             album,
+            album_uri,
+            artists: links(self.artists),
             duration_ms: self.duration_ms,
             position,
             thumb,
@@ -235,6 +259,8 @@ fn collection(kind: Kind, uri: String, title: String, subtitle: String, images: 
         title,
         subtitle,
         album: String::new(),
+        album_uri: String::new(),
+        artists: Vec::new(),
         duration_ms: 0,
         position: 0,
         thumb,
@@ -249,7 +275,7 @@ impl Album {
         let year = self.release_date.as_deref().and_then(|d| d.get(..4)).unwrap_or_default();
         let artists = join(&self.artists);
         let subtitle = if year.is_empty() { artists } else { format!("{artists} · {year}") };
-        collection(Kind::Album, self.uri, self.name, subtitle, self.images)
+        collection(Kind::Album, self.uri.unwrap_or_default(), self.name, subtitle, self.images)
     }
 }
 
@@ -489,7 +515,7 @@ impl Api {
                 page(raw, offset, track)
             }
             View::Playlist(id) => {
-                let fields = "total,next,items(item(uri,name,duration_ms,artists(name),album(name,images),show(name,images)))";
+                let fields = "total,next,items(item(uri,name,duration_ms,artists(name,uri),album(name,uri,images),show(name,images)))";
                 let path = format!(
                     "/playlists/{id}/items?limit=100&offset={offset}&additional_types=track,episode&fields={}",
                     encode(fields)
@@ -507,6 +533,30 @@ impl Api {
             }
             View::Search(query, kind) => self.search(query, *kind, offset)?,
         })
+    }
+
+    /// Temas repartidos al azar por toda la lista, sin bajarla completa: a lo sumo `SAMPLE_PAGES` + 1 consultas.
+    pub fn sample(&self, view: &View) -> Result<Vec<Item>> {
+        let first = self.fetch(view, 0)?;
+        let Some(size) = first.next else { return Ok(first.items) };
+        let mut pages: Vec<u32> = (0..first.total.div_ceil(size)).collect();
+        if pages.len() > SAMPLE_PAGES + 1 {
+            shuffle(&mut pages);
+            pages.truncate(SAMPLE_PAGES);
+        }
+        let mut items = Vec::new();
+        if pages.contains(&0) {
+            items = first.items;
+        }
+        for page in pages.into_iter().filter(|page| *page != 0) {
+            items.extend(self.fetch(view, page * size)?.items);
+        }
+        Ok(items)
+    }
+
+    /// Foto de un artista; los temas solo traen su nombre.
+    pub fn artist_picture(&self, id: &str) -> Result<Option<String>> {
+        Ok(pictures(self.get::<Artist>(&format!("/artists/{id}"))?.images).1)
     }
 
     fn search(&self, query: &str, kind: Kind, offset: u32) -> Result<Page> {
@@ -600,6 +650,13 @@ impl Api {
             .and_then(|d| d["id"].as_str())
             .map(str::to_owned)
             .ok_or_else(|| other("Spotify todavía no ve este dispositivo."))
+    }
+}
+
+/// Mezcla en el lugar (Fisher-Yates).
+pub fn shuffle<T>(items: &mut [T]) {
+    for last in (1..items.len()).rev() {
+        items.swap(last, getrandom::u32().unwrap_or(0) as usize % (last + 1));
     }
 }
 
@@ -811,6 +868,46 @@ mod tests {
         };
         assert!(editable("yo", false) && editable("otro", true));
         assert!(!editable("otro", false));
+    }
+
+    #[test]
+    fn el_aleatorio_recorre_toda_la_lista() {
+        const PAGE: &str = r#"{"total":6,"next":"x","items":[{"track":{"uri":"a"}},{"track":{"uri":"b"}}]}"#;
+        // Corta: se baja entera, una vez cada página.
+        let (api, server) = serve(vec![PAGE; 3]);
+        assert_eq!(api.sample(&View::Liked).unwrap().len(), 6);
+        let seen = server.join().unwrap();
+        assert!(seen[1].0.contains("offset=2 ") && seen[2].0.contains("offset=4 "));
+
+        // Larga: se sortean páginas distintas y nunca más allá del final.
+        const LONG: &str = r#"{"total":2000,"next":"x","items":[{"track":{"uri":"a"}},{"track":{"uri":"b"}}]}"#;
+        let (api, server) = serve(vec![LONG; SAMPLE_PAGES + 1]);
+        let items = api.sample(&View::Liked).unwrap();
+        // Si salió sorteada la primera página, sobra una respuesta: se consume para cerrar el servidor.
+        let _ = api.fetch(&View::Liked, 0);
+        assert_eq!(items.len(), SAMPLE_PAGES * 2);
+        let mut offsets: Vec<u32> = (server.join().unwrap().iter().skip(1))
+            .map(|(line, _)| line.split("offset=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        assert!(offsets.iter().all(|offset| offset % 2 == 0 && *offset < 2000));
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len(), SAMPLE_PAGES);
+    }
+
+    #[test]
+    fn enlaza_artistas_y_album_salvo_en_podcasts_y_archivos_locales() {
+        let item = |raw: Value| serde_json::from_value::<Track>(raw).unwrap().item(0);
+        let song = item(json!({ "uri": "spotify:track:1", "artists": [
+            { "name": "A", "uri": "spotify:artist:1" }, { "name": "B", "uri": null }],
+            "album": { "uri": "spotify:album:9", "name": "D" } }));
+        assert_eq!(song.artists, [Link { name: "A".into(), uri: "spotify:artist:1".into() }]);
+        assert_eq!((song.subtitle.as_str(), song.album_uri.as_str()), ("A, B", "spotify:album:9"));
+        let local = item(json!({ "uri": "spotify:local:x", "artists": [{ "name": "A", "uri": null }],
+            "album": { "uri": null, "name": "D" } }));
+        assert!(local.artists.is_empty() && local.album_uri.is_empty());
+        let episode = item(json!({ "uri": "spotify:episode:1", "show": { "uri": "spotify:show:1", "name": "P" } }));
+        assert_eq!((episode.album.as_str(), episode.album_uri.as_str()), ("P", ""));
     }
 
     #[test]

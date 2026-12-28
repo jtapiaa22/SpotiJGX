@@ -72,6 +72,11 @@ fn playing(ui: &MainWindow) {
     app.set_track_uri("spotify:track:2".into());
     app.set_track_title("Neón".into());
     app.set_track_artist("Artista de prueba, Otra Voz".into());
+    let artists: Vec<slint::SharedString> = vec!["Artista de prueba".into(), "Otra Voz".into()];
+    app.set_track_artists(ModelRc::new(VecModel::from(artists.clone())));
+    app.set_menu_artists(ModelRc::new(VecModel::from(artists)));
+    app.set_track_album(true);
+    app.set_menu_album(true);
     track(ui, 4);
     app.set_playing(true);
     app.set_saved(true);
@@ -131,7 +136,13 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
                 track(&ui, 9);
             }
             2 => app.set_expanded(true),
-            3 => app.set_playing(false),
+            3 => {
+                app.set_playing(false);
+                app.set_track_title("Un nombre de canción bastante largo para comprobar cómo se recorta".into());
+                let artists = ["Una Orquesta Larguísima", "Otra Voz", "Los Invitados de Siempre", "Coro Municipal", "DJ Inventado"];
+                let artists: Vec<slint::SharedString> = artists.map(Into::into).into();
+                app.set_track_artists(ModelRc::new(VecModel::from(artists)));
+            }
             4 => {
                 app.set_expanded(false);
                 app.set_notice("".into());

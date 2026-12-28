@@ -1,16 +1,16 @@
 //! Une la interfaz con el motor de audio y la Web API. Todo este módulo corre en el hilo de la interfaz.
 
-use crate::api::{self, Api, Error, Item, Kind, View};
+use crate::api::{self, Api, Error, Item, Kind, Link, View};
 use crate::config::{self, Config};
 use crate::engine::{Engine, Entity, Event, LaunchOptions, Options, Position, QueueEntry, Status};
-use crate::images::{Images, Key, Style};
+use crate::images::{Failure, Images, Key, Pixels, Style};
 use crate::lyrics::{self, Lyrics, Song};
 use crate::rows::Rows;
 use crate::shell::{self, Action, Shell};
 use crate::update::{self, Release};
 use crate::{App, EngineState, MainWindow, Page, Theme};
 use serde_json::{Value, json};
-use slint::{ComponentHandle, Image, ModelRc, Timer, TimerMode};
+use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -26,6 +26,12 @@ const CACHE_LIFE: Duration = Duration::from_secs(600);
 const CACHE_VIEWS: usize = 12;
 /// Temas que se mandan de una vez cuando la lista no es un álbum ni una playlist.
 const MAX_URIS: usize = 100;
+/// Próximos temas que se muestran; son los mismos que avisa el motor en cada cambio.
+const QUEUE_LENGTH: usize = 10;
+/// Con muchos invitados, el menú de un tema no entraría en la ventana.
+const MENU_ARTISTS: usize = 4;
+/// Lo que se espera a que el motor cambie de tema antes de dar por fallido un salto en la cola.
+const JUMP_PATIENCE: Duration = Duration::from_secs(4);
 
 thread_local! {
     static CONTROLLER: OnceCell<Rc<Controller>> = const { OnceCell::new() };
@@ -48,6 +54,9 @@ enum Job {
     CheckSaved(String),
     SetSaved(String, bool),
     Play { body: Value, fallback: String },
+    /// Reproduce temas al azar de una lista que no está cargada entera.
+    Shuffle(View),
+    ArtistPicture(String),
     Add { playlist: Item, item: Item },
     Remove { playlist: String, item: Item },
     Restore(Removed),
@@ -84,6 +93,8 @@ struct Player {
     artist: String,
     artists: String,
     album: String,
+    album_uri: String,
+    creators: Vec<Link>,
     cover: Option<String>,
     hero: Option<String>,
     position: Position,
@@ -140,6 +151,11 @@ pub struct Controller {
     notice_timer: Timer,
     verses: RefCell<Verses>,
     verse_timer: Timer,
+    /// Temas que faltan pasar para llegar al elegido en la cola.
+    jump: Cell<usize>,
+    /// Último tema que avisó el motor; durante un salto se adelanta al que se muestra.
+    engine_uri: RefCell<String>,
+    jump_timer: Timer,
     shell: Shell,
     /// La ventana está cerrada y la app sigue junto al reloj.
     hidden: Cell<bool>,
@@ -178,6 +194,9 @@ pub fn start(ui: &MainWindow, config: Config, instance: &str) -> Rc<Controller> 
         notice_timer: Timer::default(),
         verses: RefCell::default(),
         verse_timer: Timer::default(),
+        jump: Cell::new(0),
+        engine_uri: RefCell::default(),
+        jump_timer: Timer::default(),
         shell: Shell::new(instance, |action| on_ui(move |c| c.on_action(action))),
         hidden: Cell::new(false),
     });
@@ -272,12 +291,22 @@ fn work(queue: &Receiver<Job>, api: &Api, engine: &Engine, current: &AtomicU64, 
                     });
                 }
             }
-            Job::Play { body, fallback } => {
-                if let Err(error) = api.play(device, &body) {
-                    // Plan B: el motor local puede con el tema, aunque sin el resto de la lista.
-                    engine.cmd("activate");
-                    engine.send("play", json!({ "uri": fallback }));
-                    on_ui(move |c| c.on_error(&error));
+            Job::Play { body, fallback } => play_now(api, engine, device, &body, &fallback),
+            Job::Shuffle(view) => match api.sample(&view) {
+                Ok(items) => {
+                    let uris = draw(items);
+                    if let Some(first) = uris.first() {
+                        play_now(api, engine, device, &api::play_uris(&uris), first);
+                    } else {
+                        on_ui(|c| c.notify("Spotify no devolvió temas para mezclar. Probá de nuevo."));
+                    }
+                }
+                Err(error) => on_ui(move |c| c.on_error(&error)),
+            },
+            Job::ArtistPicture(id) => {
+                // Es un adorno: si falla queda el ícono.
+                if let Ok(Some(url)) = api.artist_picture(&id) {
+                    on_ui(move |c| c.on_artist_picture(&View::Artist(id), url));
                 }
             }
             Job::Add { playlist, item } => {
@@ -302,6 +331,32 @@ fn work(queue: &Receiver<Job>, api: &Api, engine: &Engine, current: &AtomicU64, 
             }
         }
     }
+}
+
+fn play_now(api: &Api, engine: &Engine, device: &str, body: &Value, fallback: &str) {
+    if let Err(error) = api.play(device, body) {
+        // Plan B: el motor local puede con el tema, aunque sin el resto de la lista.
+        engine.cmd("activate");
+        engine.send("play", json!({ "uri": fallback }));
+        on_ui(move |c| c.on_error(&error));
+    }
+}
+
+/// Mezcla los temas y deja los que entran en un pedido.
+fn draw(items: Vec<Item>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut uris: Vec<String> = (items.into_iter())
+        .filter(|item| item.kind == Kind::Track && seen.insert(item.uri.clone()))
+        .map(|item| item.uri)
+        .collect();
+    api::shuffle(&mut uris);
+    uris.truncate(MAX_URIS);
+    uris
+}
+
+fn names(links: &[Link]) -> ModelRc<SharedString> {
+    let names: Vec<SharedString> = links.iter().map(|link| link.name.as_str().into()).collect();
+    ModelRc::new(VecModel::from(names))
 }
 
 /// Primero las fijadas, en el orden en que se fijaron; después el resto, como las da Spotify.
@@ -358,6 +413,17 @@ impl Controller {
         on!(on_add_to_playlist, |c, index| c.add_to_playlist(index as usize));
         on!(on_remove_row, |c, index| c.remove_row(index as usize));
         on!(on_undo, |c| c.undo());
+        on!(on_prepare_menu, |c, index| c.prepare_menu(index as usize));
+        on!(on_open_row_artist, |c, index, artist| {
+            c.rows.get(index as usize).map(|item| c.open_artist(item.artists.get(artist as usize)))
+        });
+        on!(on_open_row_album, |c, index| c.rows.get(index as usize).map(|item| c.open_album(&item)));
+        on!(on_open_track_artist, |c, artist| {
+            let creators = c.player.borrow().creators.clone();
+            c.open_artist(creators.get(artist as usize))
+        });
+        on!(on_open_track_album, |c| c.open_track_album());
+        on!(on_play_queued, |c, index| c.jump_to(index as usize));
         on!(on_play_view, |c, shuffle| c.play_view(shuffle));
         on!(on_load_more, |c| c.load_more());
         on!(on_go_back, |c| c.go_back());
@@ -499,6 +565,60 @@ impl Controller {
         }
     }
 
+    fn prepare_menu(&self, index: usize) {
+        let Some(item) = self.rows.get(index) else { return };
+        self.app(|_, app| {
+            app.set_menu_artists(names(&item.artists[..item.artists.len().min(MENU_ARTISTS)]));
+            app.set_menu_album(!item.album_uri.is_empty());
+        });
+    }
+
+    /// Va a una página desde un tema. Si ya está abierta, solo la descubre.
+    fn go_to(&self, item: Item) {
+        self.expand(false);
+        if self.location.borrow().context.as_ref() == Some(&item.uri) {
+            return self.app(|_, app| app.set_page(Page::List));
+        }
+        self.open_item(Some(item), false);
+    }
+
+    fn open_artist(&self, artist: Option<&Link>) {
+        let Some(artist) = artist else { return };
+        let page = track_item(artist.uri.clone(), artist.name.clone());
+        self.go_to(Item { kind: Kind::Artist, subtitle: "Artista".into(), ..page });
+    }
+
+    fn open_album(&self, track: &Item) {
+        if !track.album_uri.is_empty() {
+            let page = track_item(track.album_uri.clone(), track.album.clone());
+            let (subtitle, cover) = (track.subtitle.clone(), track.cover.clone());
+            self.go_to(Item { kind: Kind::Album, subtitle, cover, ..page });
+        }
+    }
+
+    fn open_track_album(&self) {
+        let track = {
+            let player = self.player.borrow();
+            Item {
+                subtitle: player.artists.clone(),
+                album: player.album.clone(),
+                album_uri: player.album_uri.clone(),
+                cover: player.cover.clone(),
+                ..track_item(player.uri.clone(), player.title.clone())
+            }
+        };
+        self.open_album(&track);
+    }
+
+    fn on_artist_picture(&self, view: &View, url: String) {
+        if self.location.borrow().view != *view {
+            return;
+        }
+        let art = self.images.borrow_mut().get(&url, Style::Cover);
+        self.location.borrow_mut().art = Some(url);
+        self.app(|_, app| app.set_header_art(art.unwrap_or_default()));
+    }
+
     fn go_back(&self) {
         let previous = self.history.borrow_mut().pop();
         if let Some(location) = previous {
@@ -513,6 +633,9 @@ impl Controller {
         }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let view = location.view.clone();
+        if let (View::Artist(id), None) = (&view, &location.art) {
+            let _ = self.library_jobs.send(Job::ArtistPicture(id.clone()));
+        }
         *self.location.borrow_mut() = location;
 
         let cached = self.cache.borrow_mut().remove(&view).filter(|c| c.stored.elapsed() < CACHE_LIFE);
@@ -622,8 +745,19 @@ impl Controller {
         });
     }
 
-    fn on_image(&self, key: Key, pixels: Option<crate::images::Pixels>) {
-        self.images.borrow_mut().finish(key.clone(), pixels);
+    fn on_image(&self, key: Key, pixels: Result<Pixels, Failure>) {
+        match pixels {
+            Ok(pixels) => self.images.borrow_mut().finish(key.clone(), pixels),
+            Err(failure) => {
+                let wait = self.images.borrow_mut().fail(&key, failure);
+                if let Some(wait) = wait {
+                    Timer::single_shot(wait, move || {
+                        CONTROLLER.with(|cell| cell.get().map(|c| c.images.borrow().retry(key)));
+                    });
+                }
+                return;
+            }
+        }
         for rows in [&self.rows, &self.playlists, &self.own_playlists, &self.queue] {
             rows.image_ready(&key);
         }
@@ -703,6 +837,10 @@ impl Controller {
 
     /// Solo se busca la letra si se está viendo. `retry` repite una búsqueda que falló.
     fn refresh_lyrics(&self, retry: bool) {
+        // En medio de un salto el tema es de paso; al llegar se vuelve a llamar.
+        if self.jump.get() > 0 {
+            return;
+        }
         let mut expanded = false;
         self.app(|_, app| expanded = app.get_expanded());
         let (uri, song) = {
@@ -987,6 +1125,7 @@ impl Controller {
     // --- Reproducción ---
 
     fn command(&self, name: &str, fields: Value) -> bool {
+        self.cancel_jump();
         let sent = self.engine.send(name, fields);
         if !sent {
             self.engine_unavailable();
@@ -1027,10 +1166,15 @@ impl Controller {
     }
 
     fn play(&self, body: Value, fallback: String) {
+        self.play_job(Job::Play { body, fallback });
+    }
+
+    fn play_job(&self, job: Job) {
+        self.cancel_jump();
         let mut ready = false;
         self.app(|_, app| ready = app.get_engine_state() == EngineState::Ready);
         if ready {
-            let _ = self.control_jobs.send(Job::Play { body, fallback });
+            let _ = self.control_jobs.send(job);
         } else {
             self.engine_unavailable();
         }
@@ -1049,10 +1193,17 @@ impl Controller {
             self.play_whole(&uri);
             return;
         }
-        let count = self.rows.all().len();
-        if count > 0 {
-            let start = if shuffle { getrandom::u32().unwrap_or(0) as usize % count } else { 0 };
-            self.play_row(start);
+        let items = self.rows.all();
+        if items.is_empty() {
+            return;
+        }
+        if !shuffle {
+            self.play_row(0);
+        } else if self.next.get().is_some() {
+            self.notify("Mezclando toda la lista…");
+            self.play_job(Job::Shuffle(self.location.borrow().view.clone()));
+        } else if let uris @ [first, ..] = draw(items).as_slice() {
+            self.play(api::play_uris(uris), first.clone());
         }
     }
 
@@ -1084,6 +1235,56 @@ impl Controller {
         {
             self.notify(&format!("En la cola: {}", item.title));
         }
+    }
+
+    /// El motor solo sabe pasar al siguiente, así que avanza de a uno: cada aviso de
+    /// cambio de tema dispara el próximo paso (ver `set_track`).
+    fn jump_to(&self, index: usize) {
+        // Un doble clic no tiene que saltar dos veces.
+        if self.jump.get() > 0 || index >= self.queue.all().len() {
+            return;
+        }
+        let active = self.player.borrow().active;
+        if !active && !self.command("activate", Value::Null) {
+            return;
+        }
+        if self.command("skip_next", Value::Null) {
+            self.wait_jump(index + 1);
+        }
+    }
+
+    fn wait_jump(&self, left: usize) {
+        self.jump.set(left);
+        self.jump_timer.start(TimerMode::SingleShot, JUMP_PATIENCE, || {
+            CONTROLLER.with(|cell| cell.get().map(|c| c.cancel_jump()));
+        });
+    }
+
+    /// Corta un salto a medio camino y muestra el tema en el que quedó.
+    fn cancel_jump(&self) {
+        self.jump_timer.stop();
+        if self.jump.replace(0) > 0 {
+            self.engine.cmd("get_state");
+        }
+    }
+
+    /// Atiende un aviso del motor durante un salto. Devuelve si todavía no llegó.
+    fn advance_jump(&self, moved: bool) -> bool {
+        let left = self.jump.get();
+        if left == 0 || !moved {
+            return left > 0;
+        }
+        if left > 1 {
+            self.wait_jump(left - 1);
+            self.engine.cmd("skip_next");
+            return true;
+        }
+        self.jump.set(0);
+        self.jump_timer.stop();
+        if !self.player.borrow().playing {
+            self.engine.cmd("play");
+        }
+        false
     }
 
     fn play_pause(&self) {
@@ -1178,7 +1379,7 @@ impl Controller {
                 self.app(|_, app| app.set_engine_state(state));
                 if logged_in {
                     self.engine.cmd("get_state");
-                    self.engine.cmd("get_queue");
+                    self.engine.send("get_queue", json!({ "limit": QUEUE_LENGTH }));
                 }
             }
             Event::Playback(state) => {
@@ -1245,6 +1446,11 @@ impl Controller {
     }
 
     fn set_track(&self, item: &Entity) {
+        let moved = self.engine_uri.replace(item.uri.clone()) != item.uri;
+        // Los temas de paso no se muestran ni gastan consultas.
+        if self.advance_jump(moved) {
+            return;
+        }
         let changed = {
             let mut player = self.player.borrow_mut();
             player.duration_ms = item.decorations.playback.duration_ms;
@@ -1260,10 +1466,21 @@ impl Controller {
             player.artist = item.decorations.creators.first().map(|c| c.entity.name().to_owned()).unwrap_or_default();
             player.artists = if creators.is_empty() { show.clone() } else { creators.clone() };
             player.album = show.clone();
+            let parent = item.decorations.parent.as_ref().map(|p| p.entity.uri.as_str()).unwrap_or_default();
+            player.album_uri = if parent.starts_with("spotify:album:") { parent.into() } else { String::new() };
+            player.creators = (item.decorations.creators.iter())
+                .filter(|c| c.entity.uri.starts_with("spotify:artist:"))
+                .map(|c| Link { name: c.entity.name().to_owned(), uri: c.entity.uri.clone() })
+                .collect();
         }
         self.app(|_, app| {
             app.set_track_uri(item.uri.as_str().into());
             app.set_track_title(track_title(item).as_str().into());
+            let player = self.player.borrow();
+            // Si falta el enlace de alguno se muestra el texto común, para no perder nombres.
+            let complete = player.creators.len() == item.decorations.creators.len();
+            app.set_track_artists(names(if complete { &player.creators } else { &[] }));
+            app.set_track_album(!player.album_uri.is_empty());
             app.set_track_artist(if creators.is_empty() { show } else { creators }.as_str().into());
             app.set_duration_ms(item.decorations.playback.duration_ms as f32);
             if changed {
@@ -1388,6 +1605,8 @@ fn track_item(uri: String, title: String) -> Item {
         title,
         subtitle: String::new(),
         album: String::new(),
+        album_uri: String::new(),
+        artists: Vec::new(),
         duration_ms: 0,
         position: 0,
         thumb: None,

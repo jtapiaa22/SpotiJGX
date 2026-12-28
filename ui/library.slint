@@ -116,6 +116,7 @@ component TrackRow inherits Rectangle {
     function open-menu(x: length, y: length) {
         App.menu-x = x;
         App.menu-y = y;
+        App.prepare-menu(root.index);
         App.menu-row = root.index;
     }
     area := TouchArea {
@@ -368,19 +369,38 @@ export component LibraryPage inherits Rectangle {
 export component QueuePanel inherits Glass {
     floating: true;
     VerticalLayout {
-        padding: 16px;
+        padding: 10px;
+        padding-top: 16px;
         padding-right: 8px;
         spacing: 12px;
-        Text { text: "A continuación"; color: Theme.text; font-family: Theme.display-font; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+        HorizontalLayout { padding-left: 6px; Text { text: "A continuación"; color: Theme.text; font-family: Theme.display-font; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; } }
         Rectangle {
             vertical-stretch: 1;
             ListView {
-                for row in App.queue: Rectangle {
+                for row[index] in App.queue: Rectangle {
                     height: 52px;
+                    border-radius: 12px;
+                    background: touch.pressed ? Theme.fill-press : touch.has-hover ? Theme.fill-hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "Saltar a " + row.title;
+                    accessible-action-default => { App.play-queued(index); }
+                    touch := TouchArea { mouse-cursor: pointer; clicked => { App.play-queued(index); } }
                     HorizontalLayout {
+                        padding-left: 6px;
                         padding-right: 10px;
                         spacing: 11px;
-                        VerticalLayout { alignment: center; Art { width: 40px; height: 40px; source: row.art; } }
+                        VerticalLayout {
+                            alignment: center;
+                            Art {
+                                width: 40px;
+                                height: 40px;
+                                source: row.art;
+                                if touch.has-hover: Rectangle {
+                                    background: #00000080;
+                                    Icon { width: 20px; height: 20px; source: @image-url("icons/play.svg"); }
+                                }
+                            }
+                        }
                         VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 1;

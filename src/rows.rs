@@ -127,6 +127,8 @@ mod tests {
             title: String::new(),
             subtitle: String::new(),
             album: String::new(),
+            album_uri: String::new(),
+            artists: Vec::new(),
             duration_ms: 0,
             position,
             thumb: None,

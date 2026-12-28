@@ -36,6 +36,8 @@ export global App {
     in-out property <int> menu-row: -1;    // fila con el menú abierto
     in-out property <length> menu-x;
     in-out property <length> menu-y;
+    in property <[string]> menu-artists;   // a los que se puede ir desde la fila del menú
+    in property <bool> menu-album;
     in-out property <bool> picker-open;
     in property <string> picker-title;
 
@@ -47,6 +49,8 @@ export global App {
     out property <bool> is-track: root.track-uri.starts-with("spotify:track:") && root.logged-in;
     in property <bool> dj-active;
     in property <string> track-artist;
+    in property <[string]> track-artists;  // vacío si no se puede ir a su página
+    in property <bool> track-album;        // se puede ir al álbum del tema
     in property <image> track-art;
     in property <image> track-hero;        // versión grande, solo con el reproductor abierto
     in property <bool> expanded;
@@ -99,6 +103,12 @@ export global App {
     callback add-to-playlist(int);
     callback remove-row(int);
     callback undo();
+    callback prepare-menu(int);
+    callback open-row-artist(int, int);
+    callback open-row-album(int);
+    callback open-track-artist(int);
+    callback open-track-album();
+    callback play-queued(int);
     callback load-more();
     callback go-back();
     callback search(string, string);

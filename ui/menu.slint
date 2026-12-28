@@ -19,7 +19,7 @@ component MenuItem inherits Rectangle {
         padding-right: 12px;
         spacing: 12px;
         VerticalLayout { alignment: center; Icon { source: root.icon; tint: root.tint; } }
-        Text { text: root.text; color: root.tint; font-size: 13.5px; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: root.text; color: root.tint; font-size: 13.5px; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
     }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
@@ -54,6 +54,8 @@ export component TrackMenu inherits Rectangle {
             MenuItem { text: "Reproducir"; icon: @image-url("icons/play.svg"); clicked => { root.close(); App.play-row(root.target); } }
             MenuItem { text: "Agregar a la cola"; icon: @image-url("icons/queue.svg"); clicked => { root.close(); App.enqueue-row(root.target); } }
             MenuItem { text: "Agregar a una playlist"; icon: @image-url("icons/list-add.svg"); clicked => { root.close(); App.choose-playlist-for-row(root.target); } }
+            for name[index] in App.menu-artists: MenuItem { text: "Ir a " + name; icon: @image-url("icons/artist.svg"); clicked => { root.close(); App.open-row-artist(root.target, index); } }
+            if App.menu-album: MenuItem { text: "Ir al álbum"; icon: @image-url("icons/album.svg"); clicked => { root.close(); App.open-row-album(root.target); } }
             if App.view-editable: MenuItem {
                 text: "Quitar de esta playlist";
                 icon: @image-url("icons/trash.svg");

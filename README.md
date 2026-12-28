@@ -24,6 +24,12 @@ Se instala en `%LOCALAPPDATA%\Programs\SpotyJGX`, junto con el motor y tus datos
 
 Al cerrarla, la música sigue y la app queda junto al reloj. Para terminarla: clic derecho en el ícono, **Salir**. Se cambia en **Ajustes > Ventana**. Las teclas multimedia y el panel de reproducción de Windows funcionan aunque la ventana esté cerrada.
 
+## Uso
+
+- **Ir al artista o al álbum:** desde el menú de cada tema (clic derecho o los tres puntos), o tocando el título y los artistas en el reproductor grande.
+- **Cola:** un clic en un tema salta hasta él. El motor solo sabe pasar al siguiente, así que avanza de a uno; no permite quitar ni reordenar.
+- **Aleatorio:** en "Me gusta" y "Más escuchado" sortea hasta 100 temas de toda la lista, no solo de lo que está a la vista.
+
 ## Mantenimiento
 
 - **App:** al abrirse busca una versión nueva en GitHub. Si hay, aparece **Actualizar** en la barra lateral: la descarga, comprueba su SHA-256, la instala y se vuelve a abrir.

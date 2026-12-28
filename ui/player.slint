@@ -42,6 +42,21 @@ component PlayButton inherits Rectangle {
     touch := TouchArea { mouse-cursor: pointer; clicked => { App.play-pause(); } }
 }
 
+// Texto que lleva a otra página. Se aclara al pasar el puntero.
+component Link inherits Text {
+    in property <string> label: root.text;
+    in property <bool> enabled: true;
+    in property <color> rest: Theme.text-dim;
+    callback clicked();
+    color: touch.has-hover ? Theme.text : root.rest;
+    overflow: elide;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; clicked => { root.clicked(); } }
+}
+
 component Centered inherits VerticalLayout { alignment: center; }
 
 // Cápsula flotante: la lista pasa por debajo.
@@ -231,16 +246,39 @@ export component NowPlaying inherits Rectangle {
             VerticalLayout {
                 horizontal-stretch: 1;
                 spacing: 3px;
-                Text {
-                    text: App.track-title == "" ? "Nada sonando" : App.track-title;
-                    font-family: Theme.display-font;
-                    font-size: 24px;
-                    font-weight: 700;
-                    letter-spacing: -0.4px;
-                    color: Theme.text;
-                    overflow: elide;
+                // Ocupa solo lo que mide el texto: el resto de la línea no lleva a ningún lado.
+                HorizontalLayout {
+                    alignment: start;
+                    Link {
+                        enabled: App.track-album && App.logged-in;
+                        label: self.enabled ? "Ir al álbum de " + self.text : self.text;
+                        rest: Theme.text;
+                        clicked => { App.open-track-album(); }
+                        text: App.track-title == "" ? "Nada sonando" : App.track-title;
+                        font-family: Theme.display-font;
+                        font-size: 24px;
+                        font-weight: 700;
+                        letter-spacing: -0.4px;
+                    }
                 }
-                Text { text: App.track-artist; color: Theme.text-dim; font-size: 16px; overflow: elide; }
+                if App.track-artists.length == 0 || !App.logged-in: Text { text: App.track-artist; color: Theme.text-dim; font-size: 16px; overflow: elide; }
+                // Si no entran todos, se corta al final en vez de achicar cada nombre.
+                if App.track-artists.length > 0 && App.logged-in: Rectangle {
+                    height: line.preferred-height;
+                    clip: true;
+                    line := HorizontalLayout {
+                        x: 0;
+                        width: self.preferred-width;
+                        spacing: 5px;
+                        for name[index] in App.track-artists: Link {
+                            text: name + (index < App.track-artists.length - 1 ? "," : "");
+                            label: "Ir a " + name;
+                            font-size: 16px;
+                            overflow: clip;
+                            clicked => { App.open-track-artist(index); }
+                        }
+                    }
+                }
             }
             if App.is-track: Centered {
                 IconButton {
