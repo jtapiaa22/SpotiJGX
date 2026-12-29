@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const API: &str = "https://api.spotify.com/v1";
+/// Temas que admite Spotify en cada pedido para cambiar una playlist.
+const MAX_ITEMS: usize = 100;
 /// Páginas de 50 que se sortean para el aleatorio: alcanzan para llenar la cola sin gastar mucha cuota.
 const SAMPLE_PAGES: usize = 4;
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
@@ -599,8 +601,11 @@ impl Api {
         Ok(Item { editable: true, ..created.item() })
     }
 
-    /// Agrega al final. Devuelve `false` si el tema ya estaba: Spotify no lo controla y lo duplicaría.
-    pub fn add_to_playlist(&self, id: &str, uri: &str) -> Result<bool> {
+    /// Agrega al final los que todavía no están, sin repetir, y devuelve cuántos fueron:
+    /// Spotify no lo controla y los duplicaría.
+    pub fn add_to_playlist(&self, id: &str, uris: &[String]) -> Result<usize> {
+        let mut seen = std::collections::HashSet::new();
+        let mut missing: Vec<String> = uris.iter().filter(|uri| seen.insert(*uri)).cloned().collect();
         let mut offset = Some(0);
         while let Some(from) = offset {
             let fields = encode("next,items(item(uri))");
@@ -609,27 +614,34 @@ impl Api {
             );
             let raw: Value = self.get(&path)?;
             let items = raw["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if items.iter().any(|entry| entry["item"]["uri"] == uri) {
-                return Ok(false);
+            missing.retain(|uri| !items.iter().any(|entry| entry["item"]["uri"] == uri.as_str()));
+            if missing.is_empty() {
+                return Ok(0);
             }
             offset = (raw["next"].is_string() && !items.is_empty()).then_some(from + items.len() as u32);
         }
-        self.insert_in_playlist(id, uri, None)?;
-        Ok(true)
+        self.insert_in_playlist(id, &missing, None)?;
+        Ok(missing.len())
     }
 
-    pub fn insert_in_playlist(&self, id: &str, uri: &str, position: Option<u32>) -> Result<()> {
-        let mut body = json!({ "uris": [uri] });
-        if let Some(position) = position {
-            body["position"] = position.into();
+    pub fn insert_in_playlist(&self, id: &str, uris: &[String], position: Option<u32>) -> Result<()> {
+        for (index, uris) in uris.chunks(MAX_ITEMS).enumerate() {
+            let mut body = json!({ "uris": uris });
+            if let Some(position) = position {
+                body["position"] = (position + (index * MAX_ITEMS) as u32).into();
+            }
+            self.request("POST", &format!("/playlists/{id}/items"), Some(&body))?;
         }
-        self.request("POST", &format!("/playlists/{id}/items"), Some(&body)).map(drop)
+        Ok(())
     }
 
-    /// Quita todas las apariciones del tema.
-    pub fn remove_from_playlist(&self, id: &str, uri: &str) -> Result<()> {
-        let body = json!({ "items": [{ "uri": uri }] });
-        self.request("DELETE", &format!("/playlists/{id}/items"), Some(&body)).map(drop)
+    /// Quita todas las apariciones de cada tema.
+    pub fn remove_from_playlist(&self, id: &str, uris: &[String]) -> Result<()> {
+        for uris in uris.chunks(MAX_ITEMS) {
+            let items: Vec<Value> = uris.iter().map(|uri| json!({ "uri": uri })).collect();
+            self.request("DELETE", &format!("/playlists/{id}/items"), Some(&json!({ "items": items })))?;
+        }
+        Ok(())
     }
 
     pub fn is_saved(&self, uri: &str) -> Result<bool> {
@@ -856,9 +868,10 @@ mod tests {
             "{}",
             "{}",
         ]);
-        assert!(api.add_to_playlist("P", "nuevo").unwrap());
-        api.remove_from_playlist("P", "nuevo").unwrap();
-        api.insert_in_playlist("P", "nuevo", Some(4)).unwrap();
+        let nuevo = ["nuevo".to_owned()];
+        assert!(api.add_to_playlist("P", &nuevo).unwrap() == 1);
+        api.remove_from_playlist("P", &nuevo).unwrap();
+        api.insert_in_playlist("P", &nuevo, Some(4)).unwrap();
         let seen = server.join().unwrap();
         assert!(seen[1].0.contains("offset=2"), "{}", seen[1].0);
         let sent = |i: usize| (seen[i].0.as_str(), serde_json::from_str::<Value>(&seen[i].1).unwrap());
@@ -883,8 +896,19 @@ mod tests {
     #[test]
     fn no_duplica_un_tema_que_ya_estaba() {
         let (api, server) = serve(vec![r#"{"next":null,"items":[{"item":{"uri":"a"}}]}"#]);
-        assert!(!api.add_to_playlist("P", "a").unwrap());
+        assert_eq!(api.add_to_playlist("P", &["a".to_owned()]).unwrap(), 0);
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn agrega_varios_de_a_cien_y_sin_repetir() {
+        let (api, server) = serve(vec![r#"{"next":null,"items":[{"item":{"uri":"0"}}]}"#, "{}", "{}"]);
+        let uris: Vec<String> = (0..151).chain([7]).map(|n| n.to_string()).collect();
+        assert_eq!(api.add_to_playlist("P", &uris).unwrap(), 150);
+        let seen = server.join().unwrap();
+        let sent = |i: usize| serde_json::from_str::<Value>(&seen[i].1).unwrap()["uris"].as_array().unwrap().clone();
+        assert_eq!((sent(1).len(), sent(2).len()), (100, 50));
+        assert_eq!((&sent(1)[0], &sent(2)[49]), (&json!("1"), &json!("150")));
     }
 
     #[test]

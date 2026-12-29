@@ -4,7 +4,8 @@ use crate::Row;
 use crate::api::{Item, Kind};
 use crate::images::{Images, Key, Style};
 use slint::{Image, Model, ModelNotify, ModelTracker};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -76,6 +77,10 @@ pub struct Rows {
     order: RefCell<Order>,
     /// Qué elemento va en cada fila; `None` si se muestran todos y en su orden.
     shown: RefCell<Option<Vec<usize>>>,
+    /// Elementos seleccionados. Son índices de `items`, así que siguen valiendo al filtrar y ordenar.
+    selected: RefCell<BTreeSet<usize>>,
+    /// Último elemento tocado: desde ahí se selecciona un tramo.
+    anchor: Cell<Option<usize>>,
     images: Rc<RefCell<Images>>,
     /// Las colecciones se muestran como tarjetas y necesitan la carátula mediana.
     cards: bool,
@@ -84,12 +89,13 @@ pub struct Rows {
 
 impl Rows {
     pub fn new(images: Rc<RefCell<Images>>, cards: bool) -> Rc<Self> {
-        Rc::new(Self { items: RefCell::default(), order: RefCell::default(), shown: RefCell::default(), images, cards, notify: ModelNotify::default() })
+        Rc::new(Self { items: RefCell::default(), order: RefCell::default(), shown: RefCell::default(), selected: RefCell::default(), anchor: Cell::default(), images, cards, notify: ModelNotify::default() })
     }
 
     pub fn set(&self, items: Vec<Item>) {
         *self.items.borrow_mut() = items;
         *self.order.borrow_mut() = Order::default();
+        self.forget_selection();
         self.rebuild();
     }
 
@@ -146,16 +152,19 @@ impl Rows {
         }
     }
 
-    /// Quita todas las apariciones de un tema y corre las posiciones de los que siguen,
-    /// porque son las que se usan para reproducir. Devuelve las posiciones que ocupaba.
-    pub fn remove(&self, uri: &str) -> Vec<u32> {
+    /// Quita todas las apariciones de esos temas y corre las posiciones de los que siguen,
+    /// porque son las que se usan para reproducir. Devuelve qué había en cada
+    /// posición, de menor a mayor. La selección se pierde.
+    pub fn remove(&self, uris: &HashSet<&str>) -> Vec<(u32, String)> {
+        self.clear_selection();
         let organized = self.shown.borrow().is_some();
         let mut removed = Vec::new();
         let mut index = 0;
         while index < self.items.borrow().len() {
             let mut items = self.items.borrow_mut();
-            if items[index].uri == uri {
-                removed.push(items.remove(index).position);
+            if uris.contains(items[index].uri.as_str()) {
+                let item = items.remove(index);
+                removed.push((item.position, item.uri));
                 drop(items);
                 if !organized {
                     self.notify.row_removed(index, 1);
@@ -173,6 +182,59 @@ impl Rows {
 
     pub fn get(&self, row: usize) -> Option<Item> {
         self.items.borrow().get(self.source(row)?).cloned()
+    }
+
+    fn forget_selection(&self) {
+        self.selected.borrow_mut().clear();
+        self.anchor.set(None);
+    }
+
+    pub fn clear_selection(&self) {
+        self.forget_selection();
+        self.refresh();
+    }
+
+    /// Vuelve a leer las filas sin tocar cuáles son, para no mover la lista.
+    fn refresh(&self) {
+        (0..self.row_count()).for_each(|row| self.notify.row_changed(row));
+    }
+
+    pub fn toggle(&self, row: usize) {
+        let Some(source) = self.source(row) else { return };
+        let mut selected = self.selected.borrow_mut();
+        if !selected.remove(&source) {
+            selected.insert(source);
+        }
+        drop(selected);
+        self.anchor.set(Some(source));
+        self.notify.row_changed(row);
+    }
+
+    /// Suma a la selección todo lo que se ve entre la última fila tocada y esta.
+    pub fn select_to(&self, row: usize) {
+        let anchor = self.anchor.get();
+        let start = (0..self.row_count()).find(|row| anchor.is_some() && self.source(*row) == anchor).unwrap_or(row);
+        self.selected.borrow_mut().extend((start.min(row)..=start.max(row)).filter_map(|row| self.source(row)));
+        self.anchor.set(self.source(row));
+        self.refresh();
+    }
+
+    /// Suma todas las filas cargadas que se ven.
+    pub fn select_all(&self) {
+        self.selected.borrow_mut().extend((0..self.row_count()).filter_map(|row| self.source(row)));
+        self.refresh();
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected.borrow().len()
+    }
+
+    /// Los seleccionados en el orden de la lista, incluso los que el filtro esconde.
+    pub fn selected(&self) -> Vec<Item> {
+        let items = self.items.borrow();
+        let selected = self.selected.borrow();
+        let order = arrange(&items, &Order { filter: String::new(), ..self.order() });
+        order.iter().filter(|index| selected.contains(index)).filter_map(|index| items.get(*index).cloned()).collect()
     }
 
     /// Todo lo cargado, en su orden original.
@@ -212,7 +274,8 @@ impl Model for Rows {
 
     fn row_data(&self, row: usize) -> Option<Row> {
         let items = self.items.borrow();
-        let item = items.get(self.source(row)?)?;
+        let source = self.source(row)?;
+        let item = items.get(source)?;
         let (url, style) = self.art(item);
         let art = url.and_then(|url| self.images.borrow_mut().get(url, style));
         Some(Row {
@@ -224,6 +287,7 @@ impl Model for Rows {
             duration: clock(item.duration_ms).into(),
             art: art.unwrap_or_else(Image::default),
             pinned: item.pinned,
+            selected: self.selected.borrow().contains(&source),
         })
     }
 
@@ -260,7 +324,7 @@ mod tests {
     }
 
     fn list() -> Rc<Rows> {
-        Rows::new(Rc::new(RefCell::new(Images::new(|_, _| {}))), true)
+        Rows::new(Rc::new(RefCell::new(Images::new(None, |_, _| {}))), true)
     }
 
     fn uris(items: Vec<Item>) -> String {
@@ -294,7 +358,7 @@ mod tests {
         // Lo que llega después entra ordenado, y quitar una fila no toca a las otras.
         rows.append(vec![song("d", 3, "Aire", "Zoe", 9)]);
         assert_eq!(seen(), "dca");
-        assert_eq!(rows.remove("c"), [2]);
+        assert_eq!(rows.remove(&HashSet::from(["c"])), [(2, "c".into())]);
         assert_eq!(seen(), "da");
         organize("", Sort::Original, false);
         assert_eq!(seen(), "abd");
@@ -306,8 +370,41 @@ mod tests {
         let rows = list();
         // La posición 1 es un hueco que la lista no muestra.
         rows.set(vec![item("a", 0), item("x", 2), item("b", 3), item("x", 4), item("c", 5)]);
-        assert_eq!(rows.remove("x"), [2, 4]);
+        assert_eq!(rows.remove(&HashSet::from(["x"])), [(2, "x".into()), (4, "x".into())]);
         let left: Vec<_> = rows.all().into_iter().map(|i| (i.uri, i.position)).collect();
         assert_eq!(left, [("a".into(), 0), ("b".into(), 2), ("c".into(), 3)]);
+    }
+
+    #[test]
+    fn quitar_varios_recuerda_el_lugar_original_de_cada_uno() {
+        let rows = list();
+        rows.set(["a", "b", "c", "d", "e"].iter().zip(0..).map(|(uri, position)| item(uri, position)).collect());
+        assert_eq!(rows.remove(&HashSet::from(["d", "b"])), [(1, "b".into()), (3, "d".into())]);
+        let left: Vec<_> = rows.all().into_iter().map(|i| (i.uri, i.position)).collect();
+        assert_eq!(left, [("a".into(), 0), ("c".into(), 1), ("e".into(), 2)]);
+    }
+
+    #[test]
+    fn la_seleccion_sigue_a_los_temas_al_ordenar_y_filtrar() {
+        let rows = list();
+        let song = |uri: &str, position, title: &str| Item { title: title.into(), ..item(uri, position) };
+        rows.set(vec![song("a", 0, "Tres"), song("b", 1, "Dos"), song("c", 2, "Uno"), song("d", 3, "Cuatro")]);
+        rows.toggle(0);
+        rows.select_to(2);
+        rows.toggle(1);
+        assert_eq!(uris(rows.selected()), "ac");
+        // Ordenada queda d b a c: el tramo es el que se ve, no el original.
+        rows.organize(Order { sort: Sort::Title, ..Order::default() });
+        assert!(rows.row_data(2).unwrap().selected && !rows.row_data(0).unwrap().selected);
+        rows.clear_selection();
+        rows.toggle(0);
+        rows.select_to(1);
+        rows.organize(Order { filter: "uno".into(), sort: Sort::Title, reversed: false });
+        rows.select_all();
+        assert_eq!(uris(rows.selected()), "dbc");
+        rows.append(vec![song("e", 4, "Uno más")]);
+        assert_eq!(uris(rows.selected()), "dbc");
+        rows.set(Vec::new());
+        assert_eq!(rows.selected_count(), 0);
     }
 }

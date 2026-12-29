@@ -3,6 +3,7 @@ import { App } from "state.slint";
 
 // Letra que avanza sola. La rueda permite adelantarse; a los segundos vuelve a la línea que suena.
 export component LyricsView inherits Rectangle {
+    in property <bool> compact;     // letra chica, para el mini reproductor
     property <length> anchor: root.height * 0.36;
     property <length> focus-y;      // centro de la línea que suena, dentro de `content`
     property <length> scroll;
@@ -57,20 +58,20 @@ export component LyricsView inherits Rectangle {
                 changed current => { self.mark(); }
                 changed middle => { self.mark(); }
                 // Se desvanece cerca de los bordes en vez de cortarse.
-                opacity: clamp(min(self.on-screen, root.height - self.on-screen) / 80px, 0, 1);
+                opacity: clamp(min(self.on-screen, root.height - self.on-screen) / (root.compact ? 40px : 80px), 0, 1);
                 accessible-role: button;
                 accessible-label: line;
                 accessible-action-default => { App.seek-line(index); }
                 VerticalLayout {
-                    padding-top: 9px;
-                    padding-bottom: 9px;
+                    padding-top: root.compact ? 5px : 9px;
+                    padding-bottom: root.compact ? 5px : 9px;
                     Text {
                         text: line == "" ? "♪" : line;
                         color: Theme.text;
                         opacity: entry.current ? 1 : !App.lyrics-synced ? 0.85 : touch.has-hover ? 0.65 : 0.36;
                         animate opacity { duration: 260ms; }
                         font-family: Theme.display-font;
-                        font-size: App.lyrics-synced ? 26px : 19px;
+                        font-size: root.compact ? 16px : App.lyrics-synced ? 26px : 19px;
                         font-weight: App.lyrics-synced ? 700 : 600;
                         letter-spacing: -0.3px;
                         wrap: word-wrap;
@@ -88,7 +89,7 @@ export component LyricsView inherits Rectangle {
         width: root.width - 40px;
         text: App.lyrics-note;
         color: Theme.text-dim;
-        font-size: 16px;
+        font-size: root.compact ? 13px : 16px;
         font-weight: 500;
         horizontal-alignment: center;
         wrap: word-wrap;

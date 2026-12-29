@@ -54,6 +54,7 @@ export component TrackMenu inherits Rectangle {
             MenuItem { text: "Reproducir"; icon: @image-url("icons/play.svg"); clicked => { root.close(); App.play-row(root.target); } }
             MenuItem { text: "Agregar a la cola"; icon: @image-url("icons/queue.svg"); clicked => { root.close(); App.enqueue-row(root.target); } }
             MenuItem { text: "Agregar a una playlist"; icon: @image-url("icons/list-add.svg"); clicked => { root.close(); App.choose-playlist-for-row(root.target); } }
+            MenuItem { text: App.rows[root.target].selected ? "Quitar de la selección" : "Seleccionar"; icon: @image-url("icons/check.svg"); clicked => { root.close(); App.select-row(root.target, false); } }
             for name[index] in App.menu-artists: MenuItem { text: "Ir a " + name; icon: @image-url("icons/artist.svg"); clicked => { root.close(); App.open-row-artist(root.target, index); } }
             if App.menu-album: MenuItem { text: "Ir al álbum"; icon: @image-url("icons/album.svg"); clicked => { root.close(); App.open-row-album(root.target); } }
             if App.view-editable: MenuItem {

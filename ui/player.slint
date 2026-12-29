@@ -167,6 +167,7 @@ export component PlayerPill inherits Glass {
                 clicked => { App.queue-open = !App.queue-open; }
             }
         }
+        Centered { IconButton { icon: @image-url("icons/mini.svg"); label: "Mini reproductor"; clicked => { App.show-mini(true); } } }
     }
 }
 
@@ -204,6 +205,16 @@ export component NowPlaying inherits Rectangle {
         active: App.lyrics-open;
         label: App.lyrics-open ? "Ocultar la letra" : "Ver la letra";
         clicked => { App.toggle-lyrics(); }
+    }
+    IconButton {
+        x: parent.width - 2 * self.width - 24px;
+        y: 14px;
+        width: 40px;
+        height: 40px;
+        icon: @image-url("icons/mini.svg");
+        icon-size: 21px;
+        label: "Mini reproductor";
+        clicked => { App.show-mini(true); }
     }
     LyricsView {
         x: root.aside + root.column + 56px;
@@ -346,5 +357,81 @@ export component NowPlaying inherits Rectangle {
             Slider { horizontal-stretch: 1; thickness: 7px; live: true; label: "Volumen"; value: App.volume; moved(value) => { App.set-volume(value); } }
             Centered { Icon { source: @image-url("icons/volume.svg"); tint: Theme.text-dim; } }
         }
+    }
+}
+
+// Ventana chica, sin marco y siempre visible. Se mueve arrastrándola desde cualquier parte libre.
+export component MiniPlayer inherits Rectangle {
+    property <length> margin: 12px;
+    property <length> art: 80px;
+    property <length> column: root.margin + root.art + 12px;
+    WindowMoveArea { width: 100%; height: 100%; }
+    Art {
+        x: root.margin;
+        y: root.margin;
+        width: root.art;
+        height: root.art;
+        border-radius: 11px;
+        source: App.track-art;
+    }
+    VerticalLayout {
+        x: root.column;
+        y: root.margin + 1px;
+        width: root.width - root.column - 44px;
+        height: self.preferred-height;
+        spacing: 1px;
+        Text { text: App.track-title == "" ? "Nada sonando" : App.track-title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+        // Los avisos no tienen otro lugar donde mostrarse.
+        Text { text: App.notice != "" ? App.notice : App.track-artist; color: App.notice != "" ? Theme.text : Theme.text-dim; font-size: 12px; overflow: elide; }
+    }
+    IconButton {
+        x: root.width - self.width - 8px;
+        y: 8px;
+        width: 30px;
+        height: 30px;
+        icon: @image-url("icons/expand.svg");
+        icon-size: 16px;
+        label: "Volver a la ventana grande";
+        clicked => { App.show-mini(false); }
+    }
+    HorizontalLayout {
+        x: root.column - 7px;
+        y: root.margin + root.art - self.height + 3px;
+        width: root.width - self.x - 8px;
+        height: 38px;
+        spacing: 2px;
+        Centered { IconButton { width: 34px; height: 34px; icon-size: 21px; strong: true; icon: @image-url("icons/prev.svg"); label: "Anterior"; clicked => { App.previous(); } } }
+        PlayButton { width: 38px; icon-size: 25px; }
+        Centered { IconButton { width: 34px; height: 34px; icon-size: 21px; strong: true; icon: @image-url("icons/next.svg"); label: "Siguiente"; clicked => { App.next(); } } }
+        Rectangle { horizontal-stretch: 1; }
+        if App.is-track: Centered {
+            IconButton {
+                width: 32px;
+                height: 32px;
+                icon-size: 17px;
+                icon: App.saved ? @image-url("icons/heart-fill.svg") : @image-url("icons/heart.svg");
+                active: App.saved;
+                label: App.saved ? "Quitar de Me gusta" : "Guardar en Me gusta";
+                clicked => { App.toggle-saved(); }
+            }
+        }
+        Centered { IconButton { width: 32px; height: 32px; icon-size: 17px; icon: @image-url("icons/lyrics.svg"); active: App.lyrics-open; label: App.lyrics-open ? "Ocultar la letra" : "Ver la letra"; clicked => { App.toggle-lyrics(); } } }
+    }
+    Slider {
+        x: root.margin;
+        y: root.margin + root.art + 9px;
+        width: root.width - 2 * root.margin;
+        height: 16px;
+        thickness: 4px;
+        label: "Posición";
+        value: App.duration-ms > 0 ? App.position-ms / App.duration-ms : 0;
+        moved(value) => { App.seek(value); }
+    }
+    if App.lyrics-open: LyricsView {
+        compact: true;
+        x: 18px;
+        y: 126px;
+        width: root.width - 36px;
+        height: root.height - self.y - 10px;
     }
 }

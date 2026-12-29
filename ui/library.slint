@@ -106,14 +106,26 @@ component TrackRow inherits Rectangle {
     in property <int> index;
     property <bool> more-hover;
     property <bool> menu-open: App.menu-row == root.index;
+    property <bool> choosing: App.selected-count > 0;
+    // Se anotan al apretar: el clic no avisa qué teclas había.
+    property <bool> picking;
+    property <bool> range;
     property <bool> hovered: area.has-hover || quick.has-hover || root.more-hover || root.menu-open;
     property <bool> current: entry.uri != "" && entry.uri == App.track-uri;
     height: 56px;
     border-radius: 14px;
-    background: root.current ? Theme.fill : root.hovered ? #ffffff0f : transparent;
+    background: entry.selected ? Theme.fill-hover : root.current ? Theme.fill : root.hovered ? #ffffff0f : transparent;
     accessible-role: list-item;
     accessible-label: entry.title + ", " + entry.subtitle;
     accessible-action-default => { App.play-row(root.index); }
+    accessible-item-selectable: true;
+    accessible-item-selected: entry.selected;
+    function note(event: PointerEvent) {
+        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+            root.range = event.modifiers.shift;
+            root.picking = root.choosing || event.modifiers.shift || event.modifiers.control;
+        }
+    }
     function open-menu(x: length, y: length) {
         App.menu-x = x;
         App.menu-y = y;
@@ -121,8 +133,10 @@ component TrackRow inherits Rectangle {
         App.menu-row = root.index;
     }
     area := TouchArea {
-        double-clicked => { App.play-row(root.index); }
+        clicked => { if (root.picking) { App.select-row(root.index, root.range); } }
+        double-clicked => { if (!root.picking) { App.play-row(root.index); } }
         pointer-event(event) => {
+            root.note(event);
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
                 root.open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
@@ -139,11 +153,27 @@ component TrackRow inherits Rectangle {
                 height: 42px;
                 source: entry.art;
                 // El botón sobre la miniatura reproduce con un solo clic.
-                if root.hovered: Rectangle {
+                if root.hovered && !root.choosing: Rectangle {
                     background: #00000080;
                     Icon { width: 20px; height: 20px; source: @image-url("icons/play.svg"); }
                 }
-                quick := TouchArea { mouse-cursor: pointer; clicked => { App.play-row(root.index); } }
+                if root.choosing: Rectangle {
+                    background: #00000080;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        border-width: entry.selected ? 0px : 1.5px;
+                        border-color: #ffffffd9;
+                        background: entry.selected ? Theme.tint : transparent;
+                        if entry.selected: Icon { width: 15px; height: 15px; source: @image-url("icons/check.svg"); tint: Theme.on-light; }
+                    }
+                }
+                quick := TouchArea {
+                    mouse-cursor: pointer;
+                    pointer-event(event) => { root.note(event); }
+                    clicked => { if (root.picking) { App.select-row(root.index, root.range); } else { App.play-row(root.index); } }
+                }
             }
         }
         VerticalLayout {
@@ -240,7 +270,7 @@ export component LibraryPage inherits Rectangle {
     }
     function run-search() { App.search(App.query, App.search-kind); }
     // Espacio al final para que la cápsula del reproductor no tape lo último.
-    property <length> tail: 104px;
+    property <length> tail: App.selected-count > 0 ? 160px : 104px;
     property <bool> tracks: App.rows.length == 0 || App.rows[0].kind == "track";
     property <int> columns: max(2, floor((root.width - 32px) / 176px));
     // Espera a que se termine de tipear: cada búsqueda gasta cuota.
@@ -399,6 +429,30 @@ export component LibraryPage inherits Rectangle {
                 wrap: word-wrap;
             }
         }
+    }
+}
+
+// Acciones para los temas seleccionados. Flota sobre la cápsula del reproductor.
+export component SelectionBar inherits Glass {
+    // Conserva el número mientras se va.
+    property <int> count: App.selected-count;
+    property <int> last: 1;
+    changed count => { if (self.count > 0) { self.last = self.count; } }
+    floating: true;
+    width: actions.preferred-width;
+    height: 50px;
+    border-radius: 25px;
+    TouchArea { }
+    actions := HorizontalLayout {
+        padding: 6px;
+        padding-left: 20px;
+        spacing: 6px;
+        Text { text: root.last + (root.last == 1 ? " tema" : " temas"); color: Theme.text; font-weight: 600; vertical-alignment: center; }
+        Rectangle { width: 8px; }
+        TextButton { text: "A la cola"; icon: @image-url("icons/queue.svg"); clicked => { App.enqueue-selected(); } }
+        if App.logged-in: TextButton { text: "A una playlist"; icon: @image-url("icons/list-add.svg"); clicked => { App.choose-playlist-for-selected(); } }
+        if App.view-editable: TextButton { text: "Quitar"; icon: @image-url("icons/trash.svg"); clicked => { App.remove-selected(); } }
+        VerticalLayout { alignment: center; IconButton { icon: @image-url("icons/close.svg"); label: "Cancelar la selección"; clicked => { App.clear-selection(); } } }
     }
 }
 

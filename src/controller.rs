@@ -9,6 +9,7 @@ use crate::audio::{self, Output};
 use crate::rows::{Order, Rows, Sort};
 use crate::shell::{self, Action, Shell};
 use crate::update::{self, Release};
+use crate::window;
 use crate::{App, EngineState, MainWindow, Page, Theme};
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -60,10 +61,10 @@ enum Job {
     /// Reproduce temas al azar de una lista que no está cargada entera.
     Shuffle(View),
     ArtistPicture(String),
-    Add { playlist: Item, item: Item },
-    /// Crea una playlist y, si se la pidió desde un tema, lo agrega.
-    Create { name: String, item: Option<Item> },
-    Remove { playlist: String, item: Item },
+    Add { playlist: Item, uris: Vec<String> },
+    /// Crea una playlist y, si se la pidió desde uno o más temas, los agrega.
+    Create { name: String, uris: Vec<String> },
+    Remove { playlist: String, items: Vec<Item> },
     Restore(Removed),
 }
 
@@ -71,8 +72,8 @@ enum Job {
 #[derive(Clone)]
 struct Removed {
     playlist: String,
-    item: Item,
-    positions: Vec<u32>,
+    /// Posición original y tema, de menor a mayor.
+    places: Vec<(u32, String)>,
 }
 
 #[derive(Clone)]
@@ -148,8 +149,8 @@ pub struct Controller {
     generation: Arc<AtomicU64>,
     cache: RefCell<HashMap<View, Cached>>,
     player: RefCell<Player>,
-    /// Tema para el que está abierto el selector de playlists.
-    picked: RefCell<Option<Item>>,
+    /// Temas para los que está abierto el selector de playlists.
+    picked: RefCell<Vec<Item>>,
     removed: RefCell<Option<Removed>>,
     outputs: RefCell<Vec<Output>>,
     release: RefCell<Option<Release>>,
@@ -170,13 +171,15 @@ pub struct Controller {
     shell: Shell,
     /// La ventana está cerrada y la app sigue junto al reloj.
     hidden: Cell<bool>,
+    /// Lugar de la ventana grande mientras se ve el mini reproductor, y si estaba maximizada.
+    full_place: Cell<Option<(window::Place, bool)>>,
 }
 
 pub fn start(ui: &MainWindow, config: Config, instance: &str) -> Rc<Controller> {
     let api = Arc::new(Api::new(config.client_id.clone()));
     let generation = Arc::new(AtomicU64::new(0));
     let engine = Engine::start(launch_options(&config), |event| on_ui(|c| c.on_engine(event)));
-    let images = Rc::new(RefCell::new(Images::new(|key, pixels| on_ui(|c| c.on_image(key, pixels)))));
+    let images = Rc::new(RefCell::new(Images::new(Some(config::covers_dir()), |key, pixels| on_ui(|c| c.on_image(key, pixels)))));
     let controller = Rc::new(Controller {
         ui: ui.as_weak(),
         rows: Rows::new(images.clone(), true),
@@ -213,6 +216,7 @@ pub fn start(ui: &MainWindow, config: Config, instance: &str) -> Rc<Controller> 
         jump_timer: Timer::default(),
         shell: Shell::new(instance, |action| on_ui(move |c| c.on_action(action))),
         hidden: Cell::new(false),
+        full_place: Cell::default(),
     });
     controller.bind(ui);
     CONTROLLER.with(|cell| cell.set(controller.clone()).ok());
@@ -324,28 +328,29 @@ fn work(queue: &Receiver<Job>, api: &Api, engine: &Engine, current: &AtomicU64, 
                     on_ui(move |c| c.on_artist_picture(&View::Artist(id), url));
                 }
             }
-            Job::Add { playlist, item } => {
-                let result = api.add_to_playlist(playlist.id(), &item.uri);
-                on_ui(move |c| c.on_added(&playlist, result));
+            Job::Add { playlist, uris } => {
+                let result = api.add_to_playlist(playlist.id(), &uris);
+                on_ui(move |c| c.on_added(&playlist, uris.len(), result));
             }
-            Job::Create { name, item } => match api.create_playlist(&name) {
+            Job::Create { name, uris } => match api.create_playlist(&name) {
                 Ok(playlist) => {
-                    let added = item.map(|item| api.insert_in_playlist(playlist.id(), &item.uri, None));
-                    on_ui(move |c| c.on_created(playlist, added));
+                    let result = api.insert_in_playlist(playlist.id(), &uris, None);
+                    on_ui(move |c| c.on_created(playlist, uris.len(), result));
                 }
                 Err(error) => on_ui(move |c| c.on_error(&error)),
             },
-            Job::Remove { playlist, item } => {
-                let result = api.remove_from_playlist(&playlist, &item.uri);
-                on_ui(move |c| c.on_removed(playlist, item, result));
+            Job::Remove { playlist, items } => {
+                let result = api.remove_from_playlist(&playlist, &unique(&items));
+                on_ui(move |c| c.on_removed(playlist, &items, result));
             }
             Job::Restore(removed) => {
                 // De menor a mayor, cada posición ya vale en la lista que se va rearmando.
-                let result = (removed.positions.iter())
-                    .try_for_each(|p| api.insert_in_playlist(&removed.playlist, &removed.item.uri, Some(*p)));
+                let result = (runs(&removed.places).into_iter())
+                    .try_for_each(|(position, uris)| api.insert_in_playlist(&removed.playlist, &uris, Some(position)));
                 on_ui(move |c| {
                     match result {
-                        Ok(()) => c.notify("Listo, volvió a su lugar."),
+                        Ok(()) if removed.places.len() == 1 => c.notify("Listo, volvió a su lugar."),
+                        Ok(()) => c.notify("Listo, volvieron a su lugar."),
                         Err(error) => c.on_error(&error),
                     }
                     c.reload(&View::Playlist(removed.playlist));
@@ -374,6 +379,32 @@ fn draw(items: Vec<Item>) -> Vec<String> {
     api::shuffle(&mut uris);
     uris.truncate(MAX_URIS);
     uris
+}
+
+fn unique(items: &[Item]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items.iter().filter(|item| seen.insert(&item.uri)).map(|item| item.uri.clone()).collect()
+}
+
+/// Junta los temas que estaban seguidos, para reponerlos con un solo pedido.
+fn runs(places: &[(u32, String)]) -> Vec<(u32, Vec<String>)> {
+    let mut runs: Vec<(u32, Vec<String>)> = Vec::new();
+    for (position, uri) in places {
+        match runs.last_mut() {
+            Some((start, uris)) if *start + uris.len() as u32 == *position => uris.push(uri.clone()),
+            _ => runs.push((*position, vec![uri.clone()])),
+        }
+    }
+    runs
+}
+
+fn songs(count: usize) -> String {
+    if count == 1 { "1 tema".into() } else { format!("{count} temas") }
+}
+
+/// Spotify no deja sumarlos a una playlist ni a la cola, y rechaza el pedido entero.
+fn is_local(item: &Item) -> bool {
+    item.uri.starts_with("spotify:local:")
 }
 
 fn names(links: &[Link]) -> ModelRc<SharedString> {
@@ -430,15 +461,22 @@ impl Controller {
         on!(on_enqueue_row, |c, index| c.enqueue(index as usize));
         on!(on_toggle_pin, |c, index| c.toggle_pin(index as usize));
         on!(on_play_dj, |c| c.play_dj());
-        on!(on_choose_playlist_for_row, |c, index| c.choose_playlist(c.rows.get(index as usize)));
-        on!(on_choose_playlist_for_current, |c| c.choose_playlist(c.current_track()));
+        on!(on_choose_playlist_for_row, |c, index| c.choose_playlist(c.rows.get(index as usize).into_iter().collect()));
+        on!(on_choose_playlist_for_current, |c| c.choose_playlist(vec![c.current_track()]));
         on!(on_add_to_playlist, |c, index| c.add_to_playlist(index as usize));
         on!(on_create_playlist, |c, name| c.create_playlist(name.trim()));
         on!(on_new_playlist, |c| c.new_playlist());
         on!(on_organize, |c| c.organize());
         on!(on_refresh_outputs, |c| c.refresh_outputs());
         on!(on_choose_output, |c, index| c.choose_output(index as usize));
-        on!(on_remove_row, |c, index| c.remove_row(index as usize));
+        on!(on_remove_row, |c, index| c.remove(c.rows.get(index as usize).into_iter().collect()));
+        on!(on_select_row, |c, index, range| c.select_row(index as usize, range));
+        on!(on_select_all, |c| c.select_all());
+        on!(on_clear_selection, |c| c.clear_selection());
+        on!(on_enqueue_selected, |c| c.enqueue_selected());
+        on!(on_choose_playlist_for_selected, |c| c.choose_playlist(c.rows.selected()));
+        on!(on_remove_selected, |c| c.remove(c.rows.selected()));
+        on!(on_show_mini, |c, open| c.show_mini(open));
         on!(on_undo, |c| c.undo());
         on!(on_prepare_menu, |c, index| c.prepare_menu(index as usize));
         on!(on_open_row_artist, |c, index, artist| {
@@ -700,6 +738,7 @@ impl Controller {
         };
         let art = location.art.as_deref().and_then(|url| self.images.borrow_mut().get(url, Style::Cover));
         self.app(|_, app| {
+            app.set_selected_count(0);
             app.set_view_id(generation.to_string().as_str().into());
             app.set_filter("".into());
             app.set_sort("original".into());
@@ -874,7 +913,8 @@ impl Controller {
         match action {
             Action::Show => {
                 self.hidden.set(false);
-                self.app(|ui, _| crate::window::bring_to_front(ui));
+                self.show_mini(false);
+                self.app(|ui, _| window::bring_to_front(ui));
                 self.tick();
                 self.refresh_lyrics(false);
             }
@@ -885,22 +925,74 @@ impl Controller {
             Action::Next => drop(self.command("skip_next", Value::Null)),
             Action::Previous => drop(self.command("skip_prev", Value::Null)),
             Action::Seek(ms) => self.seek_to(ms),
-            Action::Quit => drop(slint::quit_event_loop()),
+            Action::Quit => {
+                self.remember_mini();
+                let _ = slint::quit_event_loop();
+            }
         }
     }
 
     /// La ventana se está cerrando: la app sigue junto al reloj o termina, según los ajustes.
     fn close_window(&self) {
+        self.remember_mini();
         if !self.config.borrow().background {
             let _ = slint::quit_event_loop();
             return;
         }
         self.hidden.set(true);
         self.verse_timer.stop();
+        // Al volver se abre la ventana grande. Se cambia recién cuando esta ya no se ve.
+        Timer::single_shot(Duration::ZERO, || {
+            CONTROLLER.with(|cell| cell.get().map(|c| c.show_mini(false)));
+        });
         if !std::mem::replace(&mut self.config.borrow_mut().background_hint, true) {
             self.shell.hint("SpotyJGX sigue abierta", "La música no se corta. Para cerrarla del todo, clic derecho en este ícono y Salir.");
         }
         self.config.borrow().save();
+    }
+
+    fn is_mini(&self) -> bool {
+        let mut mini = false;
+        self.app(|_, app| mini = app.get_mini());
+        mini
+    }
+
+    /// El mini reproductor es esta misma ventana achicada: otra gastaría memoria de más.
+    fn show_mini(&self, open: bool) {
+        if open == self.is_mini() {
+            return;
+        }
+        self.remember_mini();
+        // Se copia antes: mover la ventana puede disparar otros eventos que usen los ajustes.
+        let last = self.config.borrow().mini_position;
+        self.app(|ui, app| {
+            app.set_menu_row(-1);
+            app.set_picker_open(false);
+            app.set_expanded(false);
+            if open {
+                let maximized = ui.window().is_maximized();
+                ui.window().set_maximized(false);
+                self.full_place.set(window::place(ui).map(|place| (place, maximized)));
+                app.set_mini(true);
+                window::shrink(ui, last);
+            } else {
+                app.set_mini(false);
+                let (place, maximized) = self.full_place.take().unzip();
+                window::enlarge(ui, place, maximized == Some(true));
+            }
+        });
+        self.tick();
+        self.refresh_lyrics(true);
+    }
+
+    fn remember_mini(&self) {
+        if self.is_mini() && !self.hidden.get() {
+            let mut place = None;
+            self.app(|ui, _| place = window::place(ui));
+            if let Some(place) = place {
+                self.config.borrow_mut().mini_position = Some((place.x, place.y));
+            }
+        }
     }
 
     fn show_in_windows(&self) {
@@ -928,7 +1020,13 @@ impl Controller {
             config.save();
             config.lyrics
         };
-        self.app(|_, app| app.set_lyrics_open(open));
+        self.app(|ui, app| {
+            let before = window::place(ui);
+            app.set_lyrics_open(open);
+            if app.get_mini() {
+                window::regrow(ui, before);
+            }
+        });
         self.refresh_lyrics(true);
     }
 
@@ -939,7 +1037,7 @@ impl Controller {
             return;
         }
         let mut expanded = false;
-        self.app(|_, app| expanded = app.get_expanded());
+        self.app(|_, app| expanded = app.get_expanded() || app.get_mini());
         let (uri, song) = {
             let player = self.player.borrow();
             let song = Song {
@@ -1130,32 +1228,40 @@ impl Controller {
             && self.own_playlists.all().iter().any(|own| Some(&own.uri) == location.context.as_ref())
     }
 
-    fn current_track(&self) -> Option<Item> {
+    fn current_track(&self) -> Item {
         let uri = self.player.borrow().uri.clone();
         let mut title = String::new();
         self.app(|_, app| title = app.get_track_title().into());
-        Some(track_item(uri, title))
+        track_item(uri, title)
     }
 
-    fn choose_playlist(&self, item: Option<Item>) {
-        let Some(item) = item else { return };
+    fn choose_playlist(&self, mut items: Vec<Item>) {
+        items.retain(|item| !is_local(item));
+        let title = match items.as_slice() {
+            [] => return self.notify("Los archivos locales no se pueden agregar a una playlist."),
+            [item] => item.title.clone(),
+            items => songs(items.len()),
+        };
         self.app(|_, app| {
-            app.set_picker_title(item.title.as_str().into());
+            app.set_picker_title(title.as_str().into());
             app.set_picker_open(true);
         });
-        *self.picked.borrow_mut() = Some(item);
+        *self.picked.borrow_mut() = items;
     }
 
     fn add_to_playlist(&self, index: usize) {
         self.app(|_, app| app.set_picker_open(false));
-        let picked = self.picked.borrow_mut().take();
-        if let (Some(playlist), Some(item)) = (self.own_playlists.get(index), picked) {
-            let _ = self.control_jobs.send(Job::Add { playlist, item });
+        let uris = unique(&self.picked.take());
+        if let Some(playlist) = self.own_playlists.get(index)
+            && !uris.is_empty()
+        {
+            let _ = self.control_jobs.send(Job::Add { playlist, uris });
+            self.clear_selection();
         }
     }
 
     fn new_playlist(&self) {
-        *self.picked.borrow_mut() = None;
+        self.picked.take();
         self.app(|_, app| {
             app.set_picker_title("".into());
             app.set_picker_open(true);
@@ -1167,63 +1273,79 @@ impl Controller {
             return;
         }
         self.app(|_, app| app.set_picker_open(false));
-        let item = self.picked.borrow_mut().take();
-        let _ = self.control_jobs.send(Job::Create { name: name.to_owned(), item });
+        let uris = unique(&self.picked.take());
+        if !uris.is_empty() {
+            self.clear_selection();
+        }
+        let _ = self.control_jobs.send(Job::Create { name: name.to_owned(), uris });
     }
 
-    fn on_created(&self, playlist: Item, added: Option<api::Result<()>>) {
+    fn on_created(&self, playlist: Item, asked: usize, result: api::Result<()>) {
         let title = playlist.title.clone();
         let mut all = self.library.borrow().clone();
         all.insert(0, playlist);
         self.set_playlists(all);
-        match added {
-            None => self.notify(&format!("Creaste {title}")),
-            Some(Ok(())) => self.notify(&format!("Creaste {title} con este tema")),
-            Some(Err(error)) => self.notify(&format!("Creaste {title}, pero el tema no se pudo agregar: {error}")),
+        match result {
+            Ok(()) if asked == 0 => self.notify(&format!("Creaste {title}")),
+            Ok(()) => self.notify(&format!("Creaste {title} con {}", songs(asked))),
+            Err(error) => self.notify(&format!("Creaste {title}, pero no se pudo agregar todo: {error}")),
         }
     }
 
-    fn on_added(&self, playlist: &Item, result: api::Result<bool>) {
+    fn on_added(&self, playlist: &Item, asked: usize, result: api::Result<usize>) {
+        let title = &playlist.title;
+        // Si falló a mitad de camino, algunos pueden haber entrado.
+        if result != Ok(0) {
+            self.reload(&View::Playlist(playlist.id().to_owned()));
+        }
         match result {
-            Ok(true) => {
-                self.notify(&format!("Agregado a {}", playlist.title));
-                self.reload(&View::Playlist(playlist.id().to_owned()));
-            }
-            Ok(false) => self.notify(&format!("Ya estaba en {}", playlist.title)),
+            Ok(0) if asked == 1 => self.notify(&format!("Ya estaba en {title}")),
+            Ok(0) => self.notify(&format!("Ya estaban todos en {title}")),
+            Ok(1) if asked == 1 => self.notify(&format!("Agregado a {title}")),
+            Ok(added) if added == asked => self.notify(&format!("Agregaste {} a {title}", songs(added))),
+            Ok(added) => self.notify(&format!("Agregaste {} a {title}. El resto ya estaba.", songs(added))),
             Err(error) => self.on_error(&error),
         }
     }
 
-    fn remove_row(&self, index: usize) {
+    fn remove(&self, items: Vec<Item>) {
         let View::Playlist(playlist) = self.location.borrow().view.clone() else { return };
-        if let Some(item) = self.rows.get(index)
-            && !self.editing.replace(true)
-        {
-            let _ = self.library_jobs.send(Job::Remove { playlist, item });
+        if !items.is_empty() && !self.editing.replace(true) {
+            let _ = self.library_jobs.send(Job::Remove { playlist, items });
         }
     }
 
-    fn on_removed(&self, playlist: String, item: Item, result: api::Result<()>) {
+    fn on_removed(&self, playlist: String, items: &[Item], result: api::Result<()>) {
         self.editing.set(false);
+        let view = View::Playlist(playlist.clone());
         if let Err(error) = result {
+            // Van en tandas: la primera pudo haber salido bien.
+            if items.len() > 1 {
+                self.reload(&view);
+            }
             return self.on_error(&error);
         }
-        let view = View::Playlist(playlist.clone());
-        let title = item.title.clone();
-        let mut positions = vec![item.position];
-        if self.location.borrow().view == view {
-            positions = self.rows.remove(&item.uri);
-            self.next.set(self.next.get().map(|next| next - positions.len() as u32));
-            self.total.set(self.total.get().saturating_sub(positions.len() as u32));
+        let places = if self.location.borrow().view == view {
+            let places = self.rows.remove(&items.iter().map(|item| item.uri.as_str()).collect());
+            self.show_selection();
+            self.next.set(self.next.get().map(|next| next - places.len() as u32));
+            self.total.set(self.total.get().saturating_sub(places.len() as u32));
             if !self.rows.order().is_default() {
                 self.show_order();
                 self.load_more();
             }
+            places
         } else {
             self.cache.borrow_mut().remove(&view);
-        }
-        *self.removed.borrow_mut() = Some(Removed { playlist, item, positions });
-        self.notify(&format!("Quitaste {title}"));
+            let mut places: Vec<_> = items.iter().map(|item| (item.position, item.uri.clone())).collect();
+            places.sort();
+            places
+        };
+        *self.removed.borrow_mut() = Some(Removed { playlist, places });
+        self.notify(&match items {
+            [item] => format!("Quitaste {}", item.title),
+            items => format!("Quitaste {}", songs(items.len())),
+        });
         self.app(|_, app| app.set_can_undo(true));
     }
 
@@ -1236,6 +1358,62 @@ impl Controller {
             });
             let _ = self.library_jobs.send(Job::Restore(removed));
         }
+    }
+
+    // --- Selección ---
+
+    fn show_selection(&self) {
+        self.app(|_, app| app.set_selected_count(self.rows.selected_count() as i32));
+    }
+
+    fn select_row(&self, index: usize, range: bool) {
+        // Un artista o un álbum se abren; solo se seleccionan temas.
+        if self.rows.get(index).is_none_or(|item| item.kind != Kind::Track) {
+            return;
+        }
+        if range {
+            self.rows.select_to(index);
+        } else {
+            self.rows.toggle(index);
+        }
+        self.show_selection();
+    }
+
+    fn select_all(&self) {
+        if self.rows.get(0).is_none_or(|item| item.kind != Kind::Track) {
+            return;
+        }
+        self.rows.select_all();
+        self.show_selection();
+        if self.next.get().is_some() {
+            self.notify("Se seleccionó lo que ya está cargado. Bajá por la lista para cargar más.");
+        }
+    }
+
+    fn clear_selection(&self) {
+        if self.rows.selected_count() > 0 {
+            self.rows.clear_selection();
+            self.show_selection();
+        }
+    }
+
+    /// El motor recibe los temas de a uno.
+    fn enqueue_selected(&self) {
+        let chosen = self.rows.selected();
+        let uris: Vec<&String> =
+            chosen.iter().map(|item| &item.uri).filter(|uri| uri.starts_with("spotify:track:")).take(MAX_URIS).collect();
+        if uris.is_empty() {
+            return self.notify("Solo se pueden poner canciones de Spotify en la cola.");
+        }
+        if !uris.iter().all(|uri| self.command("add_to_queue", json!({ "uri": uri }))) {
+            return;
+        }
+        let left = chosen.len() - uris.len();
+        self.notify(&match left {
+            0 => format!("En la cola: {}", songs(uris.len())),
+            _ => format!("En la cola: {}. Quedaron {left} afuera.", songs(uris.len())),
+        });
+        self.clear_selection();
     }
 
     /// Descarta lo guardado de una vista y, si está en pantalla, la vuelve a pedir.
@@ -1263,6 +1441,8 @@ impl Controller {
 
     fn engine_unavailable(&self) {
         let mut state = EngineState::Starting;
+        // El detalle se ve en Ajustes, que está en la ventana grande.
+        self.show_mini(false);
         self.app(|_, app| {
             state = app.get_engine_state();
             app.set_expanded(false);
@@ -1711,7 +1891,7 @@ impl Controller {
             {
                 if let Some(pixels) = backdrop.to_rgb8() {
                     ui.global::<Theme>().set_tint(crate::images::tint(&pixels));
-                    crate::window::tint_title_bar(ui, &pixels);
+                    window::tint_title_bar(ui, &pixels);
                 }
                 app.set_backdrop(backdrop);
             }
@@ -1842,6 +2022,14 @@ pub fn only_instance(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repone_juntos_los_que_estaban_seguidos() {
+        let places = [(1, "a"), (2, "b"), (5, "c"), (6, "a"), (9, "d")].map(|(p, uri)| (p, uri.to_owned()));
+        let list = |uris: &[&str]| uris.iter().map(|uri| uri.to_string()).collect::<Vec<_>>();
+        assert_eq!(runs(&places), [(1, list(&["a", "b"])), (5, list(&["c", "a"])), (9, list(&["d"]))]);
+        assert!(runs(&[]).is_empty());
+    }
 
     #[test]
     fn las_fijadas_van_primero_y_en_su_orden() {

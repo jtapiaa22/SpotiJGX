@@ -2,7 +2,7 @@
 
 use crate::images::{Pixels, Style, process, tint};
 use crate::{App, EngineState, MainWindow, Page, Row, Theme};
-use slint::{ComponentHandle, Image, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Timer, TimerMode, VecModel};
 use std::cell::Cell;
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ fn rows(kind: &str, count: u32) -> ModelRc<Row> {
             duration: "3:42".into(),
             art: art(i, style),
             pinned: kind == "playlist" && i < 2,
+            selected: false,
         })
         .collect();
     ModelRc::new(VecModel::from(rows))
@@ -109,12 +110,13 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
     }
     std::fs::create_dir_all(&folder).expect("no se pudo crear la carpeta");
     let step = Cell::new(0);
+    let full = Cell::new(None);
     let weak = ui.as_weak();
     // Cada paso espera a que terminen las animaciones del anterior.
     timer.start(TimerMode::Repeated, Duration::from_millis(1100), move || {
         let ui = weak.unwrap();
         let app = ui.global::<App>();
-        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica", "7-menu", "8-selector", "9-letra-chica", "10-letra", "11-filtro", "12-nueva", "13-audio"];
+        let names = ["1-ajustes", "2-playlist", "3-grilla", "4-reproductor", "5-pausa", "6-chica", "7-menu", "8-selector", "9-letra-chica", "10-letra", "11-filtro", "12-nueva", "13-audio", "14-seleccion", "15-mini", "16-mini-letra", "17-vuelta"];
         let current = step.get();
         let started = std::time::Instant::now();
         let shot = ui.window().take_snapshot().expect("sin captura");
@@ -203,6 +205,44 @@ pub fn run(ui: &MainWindow, folder: &str) -> Result<(), slint::PlatformError> {
                 app.set_outputs(ModelRc::new(VecModel::from(outputs)));
                 app.set_output(2);
                 ui.window().set_size(slint::LogicalSize::new(1000.0, 1400.0));
+            }
+            12 => {
+                ui.window().set_size(slint::LogicalSize::new(900.0, 580.0));
+                app.set_page(Page::List);
+                app.set_filter("".into());
+                app.set_list_status("".into());
+                let rows = app.get_rows();
+                for index in [1, 2, 4] {
+                    let mut row = rows.row_data(index).unwrap();
+                    row.selected = true;
+                    rows.set_row_data(index, row);
+                }
+                app.set_selected_count(3);
+                app.set_notice("Agregaste 3 temas a Neón. El resto ya estaba.".into());
+                app.set_can_undo(false);
+            }
+            13 => {
+                app.set_notice("".into());
+                app.set_selected_count(0);
+                app.set_lyrics_open(false);
+                full.set(crate::window::place(&ui));
+                app.set_mini(true);
+                crate::window::shrink(&ui, None);
+            }
+            14 => {
+                eprintln!("mini: {:?}", crate::window::place(&ui));
+                let before = crate::window::place(&ui);
+                app.set_lyrics_open(true);
+                crate::window::regrow(&ui, before);
+            }
+            15 => {
+                eprintln!("mini con letra: {:?}", crate::window::place(&ui));
+                app.set_mini(false);
+                crate::window::enlarge(&ui, full.get(), false);
+            }
+            16 => {
+                assert_eq!(crate::window::place(&ui), full.get(), "la ventana grande vuelve a su lugar");
+                slint::quit_event_loop().expect("sin bucle de eventos");
             }
             _ => slint::quit_event_loop().expect("sin bucle de eventos"),
         }

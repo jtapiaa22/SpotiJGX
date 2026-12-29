@@ -104,6 +104,7 @@ Section "Uninstall"
   Delete "$DESKTOP\SpotyJGX.lnk"
   RMDir /r "$INSTDIR\engine"
   RMDir /r "$INSTDIR\data\cache"
+  RMDir /r "$INSTDIR\data\covers"
   RMDir /r "$INSTDIR\data\update"
   ; En silencio se conservan: perderlos obliga a configurar todo de nuevo.
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "¿Borrar también tu sesión, la key y los ajustes?" /SD IDNO IDNO keep

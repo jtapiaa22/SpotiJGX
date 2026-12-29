@@ -1,13 +1,18 @@
-//! Carátulas: descarga en segundo plano, reducción al tamaño justo y caché acotada en memoria.
+//! Carátulas: descarga en segundo plano, reducción al tamaño justo y caché acotada en memoria y en disco.
 
+use sha2::{Digest, Sha256};
 use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Imágenes que se conservan. Alcanza para varias pantallas y ocupa pocos MB.
 const CAPACITY: usize = 120;
+/// Lo que pueden ocupar en disco al abrir la app: varios miles de carátulas.
+const DISK_LIMIT: u64 = 150 * 1024 * 1024;
 /// Reintentos de una descarga cortada, cada uno con el doble de espera: unos 8 minutos en total.
 const RETRIES: u32 = 8;
 
@@ -46,17 +51,22 @@ pub struct Images {
 }
 
 impl Images {
-    pub fn new(done: impl Fn(Key, Result<Pixels, Failure>) + Send + Sync + 'static) -> Self {
+    /// `folder` guarda lo descargado entre una sesión y otra; sin ella solo se usa la memoria.
+    pub fn new(folder: Option<PathBuf>, done: impl Fn(Key, Result<Pixels, Failure>) + Send + Sync + 'static) -> Self {
         let (jobs, queue) = channel::<Key>();
         let queue = Arc::new(Mutex::new(queue));
         let done = Arc::new(done);
         let http = crate::api::agent();
+        let disk = folder.map(|folder| Arc::new(Disk { folder }));
+        if let Some(disk) = disk.clone() {
+            std::thread::spawn(move || disk.prune(DISK_LIMIT));
+        }
         for _ in 0..2 {
-            let (queue, done, http) = (queue.clone(), done.clone(), http.clone());
+            let (queue, done, http, disk) = (queue.clone(), done.clone(), http.clone(), disk.clone());
             std::thread::spawn(move || {
                 loop {
                     let Ok(key) = queue.lock().unwrap().recv() else { return };
-                    let pixels = load(&http, &key);
+                    let pixels = load(&http, disk.as_deref(), &key);
                     done(key, pixels);
                 }
             });
@@ -116,7 +126,64 @@ impl Images {
     }
 }
 
-fn load(http: &ureq::Agent, key: &Key) -> Result<Pixels, Failure> {
+/// Carátulas tal como las manda Spotify, una por archivo. Un error de disco nunca impide verlas.
+struct Disk {
+    folder: PathBuf,
+}
+
+impl Disk {
+    fn file(&self, url: &str) -> PathBuf {
+        let name: String = Sha256::digest(url).iter().map(|byte| format!("{byte:02x}")).collect();
+        self.folder.join(name)
+    }
+
+    fn read(&self, url: &str) -> Option<image::DynamicImage> {
+        let path = self.file(url);
+        let picture = image::load_from_memory(&std::fs::read(&path).ok()?).ok()?;
+        // La fecha dice cuáles se usan: `prune` borra primero las más viejas.
+        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        Some(picture)
+    }
+
+    fn write(&self, url: &str, bytes: &[u8]) {
+        // Cada descarga usa su propio archivo temporal: dos hilos pueden traer la misma carátula.
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let path = self.file(url);
+        let partial = path.with_extension(format!("{}.tmp", SERIAL.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::create_dir_all(&self.folder);
+        if std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, &path)).is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+    }
+
+    /// Borra las que hace más que no se usan hasta quedar por debajo de `limit` bytes.
+    fn prune(&self, limit: u64) {
+        let Ok(folder) = std::fs::read_dir(&self.folder) else { return };
+        let mut files: Vec<(SystemTime, u64, PathBuf)> = (folder.flatten())
+            .filter_map(|entry| {
+                let data = entry.metadata().ok().filter(|data| data.is_file())?;
+                Some((data.modified().ok()?, data.len(), entry.path()))
+            })
+            .collect();
+        files.sort();
+        let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+        for (_, size, path) in files {
+            if total <= limit {
+                break;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                total -= size;
+            }
+        }
+    }
+}
+
+fn load(http: &ureq::Agent, disk: Option<&Disk>, key: &Key) -> Result<Pixels, Failure> {
+    if let Some(picture) = disk.and_then(|disk| disk.read(&key.url)) {
+        return Ok(process(&picture, key.style));
+    }
     let mut response = http.get(&key.url).call().map_err(|_| Failure::Temporary)?;
     let status = response.status();
     if !status.is_success() {
@@ -126,6 +193,9 @@ fn load(http: &ureq::Agent, key: &Key) -> Result<Pixels, Failure> {
     let body = response.body_mut().with_config().limit(8 * 1024 * 1024).read_to_vec();
     let bytes = body.map_err(|_| Failure::Temporary)?;
     let picture = image::load_from_memory(&bytes).map_err(|_| Failure::Permanent)?;
+    if let Some(disk) = disk {
+        disk.write(&key.url, &bytes);
+    }
     Ok(process(&picture, key.style))
 }
 
@@ -180,7 +250,7 @@ mod tests {
 
     #[test]
     fn reintenta_cortes_pero_no_imagenes_rotas() {
-        let mut images = Images::new(|_, _| {});
+        let mut images = Images::new(None, |_, _| {});
         let key = |url: &str| Key { url: url.into(), style: Style::Thumb };
         let (cut, broken) = (key("a"), key("b"));
         images.pending.insert(cut.clone(), 0);
@@ -191,6 +261,34 @@ mod tests {
         assert!(!images.pending.contains_key(&cut), "tiene que poder pedirse otra vez");
         assert_eq!(images.fail(&broken, Failure::Permanent), None);
         assert!(images.pending.contains_key(&broken), "no se vuelve a pedir");
+    }
+
+    #[test]
+    fn guarda_en_disco_y_borra_las_menos_usadas() {
+        let folder = std::env::temp_dir().join(format!("spotyjgx-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let disk = Disk { folder: folder.clone() };
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(8, 8).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = jpeg.into_inner();
+        assert!(disk.read("a").is_none());
+        disk.write("a", &jpeg);
+        disk.write("b", &jpeg);
+        disk.write("rota", b"no es una imagen");
+        assert!(disk.read("rota").is_none(), "se vuelve a bajar");
+        let old = |url: &str, seconds| {
+            let file = std::fs::File::options().write(true).open(disk.file(url)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(seconds)).unwrap();
+        };
+        old("a", 50);
+        old("b", 40);
+        old("rota", 60);
+        // Leerla la renueva: la que se borra es la otra.
+        assert!(disk.read("a").is_some());
+        disk.prune(jpeg.len() as u64);
+        assert!(disk.read("a").is_some() && disk.read("b").is_none());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "sin temporales");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

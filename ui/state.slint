@@ -7,6 +7,7 @@ export struct Row {
     duration: string,
     art: image,
     pinned: bool,
+    selected: bool,
 }
 
 export enum Page { list, setup }
@@ -37,6 +38,12 @@ export global App {
     in-out property <string> sort: "original";   // original | title | artist | duration
     in-out property <bool> sort-reversed;
     in property <string> list-status;      // cuánto falta cargar o cuántos coinciden
+
+    in property <int> selected-count;      // temas seleccionados en la lista abierta
+
+    in property <bool> mini;               // la ventana es el mini reproductor
+    out property <length> mini-width: 344px;
+    out property <length> mini-height: root.lyrics-open ? 400px : 128px;
 
     in-out property <int> menu-row: -1;    // fila con el menú abierto
     in-out property <length> menu-x;
@@ -114,6 +121,13 @@ export global App {
     callback refresh-outputs();
     callback choose-output(int);
     callback remove-row(int);
+    callback select-row(int, bool);        // el segundo pide todo el tramo desde la última
+    callback select-all();
+    callback clear-selection();
+    callback enqueue-selected();
+    callback choose-playlist-for-selected();
+    callback remove-selected();
+    callback show-mini(bool);
     callback undo();
     callback prepare-menu(int);
     callback open-row-artist(int, int);

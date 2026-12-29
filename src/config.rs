@@ -35,6 +35,11 @@ pub fn engine_data_dir() -> PathBuf {
     data_dir().join("soloist")
 }
 
+/// Aparte de `cache`, que administra el motor.
+pub fn covers_dir() -> PathBuf {
+    data_dir().join("covers")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -53,6 +58,8 @@ pub struct Config {
     /// URI de las playlists fijadas, en el orden en que se muestran.
     pub pinned: Vec<String>,
     pub volume: u8,
+    /// Dónde quedó el mini reproductor, en píxeles de pantalla.
+    pub mini_position: Option<(i32, i32)>,
     /// Muestra la letra en el reproductor grande.
     pub lyrics: bool,
     /// Al cerrar la ventana la música sigue y la app queda junto al reloj.
@@ -73,6 +80,7 @@ impl Default for Config {
             light_mode: false,
             pinned: Vec::new(),
             volume: 60,
+            mini_position: None,
             lyrics: false,
             background: true,
             background_hint: false,
