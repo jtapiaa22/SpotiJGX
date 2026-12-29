@@ -463,7 +463,21 @@ export component QueuePanel inherits Glass {
         padding-top: 16px;
         padding-right: 8px;
         spacing: 12px;
-        HorizontalLayout { padding-left: 6px; Text { text: "A continuación"; color: Theme.text; font-family: Theme.display-font; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; } }
+        HorizontalLayout {
+            height: 28px;
+            padding-left: 6px;
+            Text { text: "A continuación"; color: Theme.text; font-family: Theme.display-font; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; vertical-alignment: center; horizontal-stretch: 1; }
+            if App.own-count > 0: Rectangle {
+                width: 66px;
+                border-radius: 14px;
+                background: clear.pressed ? Theme.fill-press : clear.has-hover ? Theme.fill-hover : Theme.fill;
+                accessible-role: button;
+                accessible-label: "Vaciar la cola";
+                accessible-action-default => { App.clear-queue(); }
+                Text { text: "Vaciar"; color: Theme.text; font-size: 12px; font-weight: 600; }
+                clear := TouchArea { mouse-cursor: pointer; clicked => { App.clear-queue(); } }
+            }
+        }
         Rectangle {
             vertical-stretch: 1;
             ListView {
@@ -497,6 +511,10 @@ export component QueuePanel inherits Glass {
                             spacing: 2px;
                             Text { text: row.title; color: Theme.text; font-weight: 500; overflow: elide; }
                             Text { text: row.subtitle; color: Theme.text-dim; font-size: 12px; overflow: elide; }
+                        }
+                        if index >= App.own-start && index < App.own-start + App.own-count: VerticalLayout {
+                            alignment: center;
+                            IconButton { width: 28px; height: 28px; icon-size: 15px; icon: @image-url("icons/close.svg"); label: "Quitar de la cola " + row.title; clicked => { App.unqueue(index); } }
                         }
                     }
                 }

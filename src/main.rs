@@ -9,6 +9,7 @@ mod demo;
 mod engine;
 mod images;
 mod lyrics;
+mod queue;
 mod rows;
 mod shell;
 mod update;

@@ -78,6 +78,8 @@ export global App {
     in property <string> quality;
     in-out property <bool> queue-open;
     in property <[Row]> queue;
+    in property <int> own-start;           // tramo de la cola que se puede quitar
+    in property <int> own-count;
 
     in property <EngineState> engine-state: EngineState.starting;
     in property <string> engine-message;
@@ -135,6 +137,8 @@ export global App {
     callback open-track-artist(int);
     callback open-track-album();
     callback play-queued(int);
+    callback unqueue(int);
+    callback clear-queue();
     callback load-more();
     callback go-back();
     callback search(string, string);

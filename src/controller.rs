@@ -6,6 +6,7 @@ use crate::engine::{Engine, Entity, Event, LaunchOptions, Options, Position, Que
 use crate::images::{Failure, Images, Key, Pixels, Style};
 use crate::lyrics::{self, Lyrics, Song};
 use crate::audio::{self, Output};
+use crate::queue::{Queue, Reach};
 use crate::rows::{Order, Rows, Sort};
 use crate::shell::{self, Action, Shell};
 use crate::update::{self, Release};
@@ -36,6 +37,13 @@ const MENU_ARTISTS: usize = 4;
 const PAGE_PAUSE: Duration = Duration::from_secs(20);
 /// Lo que se espera a que el motor cambie de tema antes de dar por fallido un salto en la cola.
 const JUMP_PATIENCE: Duration = Duration::from_secs(4);
+/// Lo que se espera a que el motor confirme un tema agregado antes de pasar a él igual.
+const HAND_PATIENCE: Duration = Duration::from_millis(1500);
+/// Cuánto antes del final se le entrega al motor el próximo de la cola: le da tiempo a
+/// cargarlo sin cortes, y hasta entonces se lo puede quitar.
+const HAND_LEAD_MS: f64 = 8000.0;
+/// Al cambiar de tema, la posición tarda en ponerse al día.
+const SETTLE: Duration = Duration::from_secs(3);
 
 thread_local! {
     static CONTROLLER: OnceCell<Rc<Controller>> = const { OnceCell::new() };
@@ -66,6 +74,13 @@ enum Job {
     Create { name: String, uris: Vec<String> },
     Remove { playlist: String, items: Vec<Item> },
     Restore(Removed),
+}
+
+/// Algo nuevo para reproducir.
+enum Start {
+    Job(Job),
+    /// Un contexto entero lo resuelve el motor local, sin pasar por la Web API.
+    Whole(String),
 }
 
 /// Lo último que se quitó de una playlist, para poder deshacerlo.
@@ -138,6 +153,12 @@ pub struct Controller {
     /// Playlists a las que se les puede agregar temas.
     own_playlists: Rc<Rows>,
     queue: Rc<Rows>,
+    upcoming: RefCell<Queue>,
+    /// Temas agregados que tiene que confirmar el motor para pasar a ellos; cero si no se espera nada.
+    awaited: Cell<usize>,
+    /// Lo que va a sonar cuando se termine de pasar lo que quedaba en la cola del motor.
+    starting: RefCell<Option<Start>>,
+    track_since: Cell<Instant>,
     location: RefCell<Location>,
     history: RefCell<Vec<Location>>,
     next: Cell<Option<u32>>,
@@ -187,6 +208,10 @@ pub fn start(ui: &MainWindow, config: Config, instance: &str) -> Rc<Controller> 
         library: RefCell::default(),
         own_playlists: Rows::new(images.clone(), false),
         queue: Rows::new(images.clone(), false),
+        upcoming: RefCell::default(),
+        awaited: Cell::new(0),
+        starting: RefCell::default(),
+        track_since: Cell::new(Instant::now()),
         images,
         location: RefCell::new(section("liked")),
         history: RefCell::default(),
@@ -458,7 +483,7 @@ impl Controller {
         on!(on_open_playlist, |c, index| c.open_item(c.playlists.get(index as usize), true));
         on!(on_open_row, |c, index| c.open_item(c.rows.get(index as usize), false));
         on!(on_play_row, |c, index| c.play_row(index as usize));
-        on!(on_enqueue_row, |c, index| c.enqueue(index as usize));
+        on!(on_enqueue_row, |c, index| c.enqueue(c.rows.get(index as usize).into_iter().collect()));
         on!(on_toggle_pin, |c, index| c.toggle_pin(index as usize));
         on!(on_play_dj, |c| c.play_dj());
         on!(on_choose_playlist_for_row, |c, index| c.choose_playlist(c.rows.get(index as usize).into_iter().collect()));
@@ -494,7 +519,9 @@ impl Controller {
         on!(on_go_back, |c| c.go_back());
         on!(on_search, |c, query, kind| c.search(&query, &kind));
         on!(on_play_pause, |c| c.play_pause());
-        on!(on_next, |c| c.command("skip_next", Value::Null));
+        on!(on_next, |c| c.skip_next());
+        on!(on_unqueue, |c, index| c.unqueue(index as usize));
+        on!(on_clear_queue, |c| c.clear_queue());
         on!(on_previous, |c| c.command("skip_prev", Value::Null));
         on!(on_seek, |c, value| c.seek(value));
         on!(on_set_volume, |c, value| c.set_volume(value));
@@ -922,7 +949,7 @@ impl Controller {
             Action::Play if !playing => self.play_pause(),
             Action::Pause if playing => self.play_pause(),
             Action::Play | Action::Pause => {}
-            Action::Next => drop(self.command("skip_next", Value::Null)),
+            Action::Next => self.skip_next(),
             Action::Previous => drop(self.command("skip_prev", Value::Null)),
             Action::Seek(ms) => self.seek_to(ms),
             Action::Quit => {
@@ -1397,23 +1424,10 @@ impl Controller {
         }
     }
 
-    /// El motor recibe los temas de a uno.
     fn enqueue_selected(&self) {
-        let chosen = self.rows.selected();
-        let uris: Vec<&String> =
-            chosen.iter().map(|item| &item.uri).filter(|uri| uri.starts_with("spotify:track:")).take(MAX_URIS).collect();
-        if uris.is_empty() {
-            return self.notify("Solo se pueden poner canciones de Spotify en la cola.");
+        if self.enqueue(self.rows.selected()) {
+            self.clear_selection();
         }
-        if !uris.iter().all(|uri| self.command("add_to_queue", json!({ "uri": uri }))) {
-            return;
-        }
-        let left = chosen.len() - uris.len();
-        self.notify(&match left {
-            0 => format!("En la cola: {}", songs(uris.len())),
-            _ => format!("En la cola: {}. Quedaron {left} afuera.", songs(uris.len())),
-        });
-        self.clear_selection();
     }
 
     /// Descarta lo guardado de una vista y, si está en pantalla, la vuelve a pedir.
@@ -1487,13 +1501,42 @@ impl Controller {
     }
 
     fn play_job(&self, job: Job) {
+        self.start(Start::Job(job));
+    }
+
+    /// Reproduce algo nuevo y descarta la cola. Lo que ya tiene el motor no se puede sacar y
+    /// sonaría después, así que primero se lo pasa de largo.
+    fn start(&self, start: Start) -> bool {
         self.cancel_jump();
         let mut ready = false;
         self.app(|_, app| ready = app.get_engine_state() == EngineState::Ready);
-        if ready {
-            let _ = self.control_jobs.send(job);
-        } else {
+        if !ready {
             self.engine_unavailable();
+            return false;
+        }
+        let leftovers = {
+            let mut upcoming = self.upcoming.borrow_mut();
+            upcoming.clear();
+            upcoming.leftovers()
+        };
+        self.show_queue();
+        if leftovers > 0 && self.player.borrow().active {
+            self.skip(leftovers);
+            *self.starting.borrow_mut() = Some(start);
+        } else {
+            self.start_now(start);
+        }
+        true
+    }
+
+    fn start_now(&self, start: Start) {
+        match start {
+            Start::Job(job) => drop(self.control_jobs.send(job)),
+            Start::Whole(uri) => {
+                if self.player.borrow().active || self.command("activate", Value::Null) {
+                    self.command("play", json!({ "uri": uri }));
+                }
+            }
         }
     }
 
@@ -1526,12 +1569,8 @@ impl Controller {
         }
     }
 
-    /// Un contexto entero lo resuelve el motor local, sin pasar por la Web API.
     fn play_whole(&self, uri: &str) -> bool {
-        if !self.player.borrow().active && !self.command("activate", Value::Null) {
-            return false;
-        }
-        self.command("play", json!({ "uri": uri }))
+        self.start(Start::Whole(uri.to_owned()))
     }
 
     fn play_dj(&self) {
@@ -1548,40 +1587,158 @@ impl Controller {
         self.expand(true);
     }
 
-    fn enqueue(&self, index: usize) {
-        if let Some(item) = self.rows.get(index)
-            && self.command("add_to_queue", json!({ "uri": item.uri }))
-        {
-            self.notify(&format!("En la cola: {}", item.title));
+    // --- Cola ---
+
+    /// Devuelve `false` si no había nada que el motor pudiera poner en la cola.
+    fn enqueue(&self, mut items: Vec<Item>) -> bool {
+        let asked = items.len();
+        items.retain(|item| item.uri.starts_with("spotify:track:"));
+        let text = match items.as_slice() {
+            [] => {
+                self.notify("Solo se pueden poner canciones de Spotify en la cola.");
+                return false;
+            }
+            [item] if asked == 1 => format!("En la cola: {}", item.title),
+            items if items.len() == asked => format!("En la cola: {}", songs(asked)),
+            items => format!("En la cola: {}. El resto no son canciones de Spotify.", songs(items.len())),
+        };
+        self.upcoming.borrow_mut().add(items);
+        self.show_queue();
+        self.notify(&text);
+        true
+    }
+
+    fn show_queue(&self) {
+        let (rows, (start, count)) = {
+            let upcoming = self.upcoming.borrow();
+            (upcoming.rows(), upcoming.own_rows())
+        };
+        self.queue.set(rows);
+        self.app(|_, app| {
+            app.set_own_start(start as i32);
+            app.set_own_count(count as i32);
+        });
+    }
+
+    fn unqueue(&self, index: usize) {
+        self.upcoming.borrow_mut().remove(index);
+        self.show_queue();
+    }
+
+    fn clear_queue(&self) {
+        self.upcoming.borrow_mut().clear();
+        self.show_queue();
+    }
+
+    /// Le entrega al motor el próximo de la cola cuando el tema está por terminar.
+    fn feed_queue(&self) {
+        let near_end = {
+            let player = self.player.borrow();
+            player.playing
+                && player.active
+                && player.duration_ms > 0.0
+                // Repitiendo un tema, la cola espera.
+                && player.options.repeat != "track"
+                && player.duration_ms - player.position.at(now_ms()) < HAND_LEAD_MS
+        };
+        if near_end && self.jump.get() == 0 && self.track_since.get().elapsed() > SETTLE {
+            self.hand_next();
         }
     }
 
-    /// El motor solo sabe pasar al siguiente, así que avanza de a uno: cada aviso de
-    /// cambio de tema dispara el próximo paso (ver `set_track`).
+    fn hand_next(&self) {
+        let uri = self.upcoming.borrow_mut().hand_next();
+        if let Some(uri) = uri {
+            self.engine.send("add_to_queue", json!({ "uri": uri }));
+            self.show_queue();
+        }
+    }
+
+    fn skip_next(&self) {
+        if self.awaited.get() > 0 {
+            return;
+        }
+        if self.player.borrow().active {
+            self.hand_next();
+            let upcoming = self.upcoming.borrow();
+            if upcoming.leftovers() > upcoming.in_engine() {
+                drop(upcoming);
+                self.cancel_jump();
+                return self.await_queue(1);
+            }
+        }
+        self.command("skip_next", Value::Null);
+    }
+
+    /// Pasa `count` temas en cuanto el motor confirme que tiene esa cantidad en la cola.
+    fn await_queue(&self, count: usize) {
+        self.awaited.set(count);
+        self.jump_timer.start(TimerMode::SingleShot, HAND_PATIENCE, move || {
+            CONTROLLER.with(|cell| cell.get().map(|c| c.skip(count)));
+        });
+    }
+
+    fn on_queue(&self, entries: Vec<QueueEntry>) {
+        let entries = entries.into_iter().map(|entry| (entry.source == "queue", queue_item(entry))).collect();
+        self.upcoming.borrow_mut().update(entries);
+        self.show_queue();
+        let awaited = self.awaited.get();
+        if awaited > 0 && self.upcoming.borrow().in_engine() >= awaited {
+            self.skip(awaited);
+        }
+    }
+
     fn jump_to(&self, index: usize) {
         // Un doble clic no tiene que saltar dos veces.
-        if self.jump.get() > 0 || index >= self.queue.all().len() {
+        if self.jump.get() > 0 || self.awaited.get() > 0 {
             return;
         }
         let active = self.player.borrow().active;
         if !active && !self.command("activate", Value::Null) {
             return;
         }
+        let reach = self.upcoming.borrow_mut().reach(index);
+        let Some((reach, uri)) = reach else { return };
+        self.cancel_jump();
+        if let Some(uri) = uri {
+            self.engine.send("add_to_queue", json!({ "uri": uri }));
+            self.show_queue();
+        }
+        match reach {
+            Reach::Skip(count) => self.skip(count),
+            Reach::HandThenSkip(count) | Reach::WaitThenSkip(count) => self.await_queue(count),
+        }
+    }
+
+    /// El motor solo sabe pasar al siguiente, así que avanza de a uno: cada aviso de
+    /// cambio de tema dispara el próximo paso (ver `set_track`).
+    fn skip(&self, count: usize) {
         if self.command("skip_next", Value::Null) {
-            self.wait_jump(index + 1);
+            self.wait_jump(count);
         }
     }
 
     fn wait_jump(&self, left: usize) {
         self.jump.set(left);
         self.jump_timer.start(TimerMode::SingleShot, JUMP_PATIENCE, || {
-            CONTROLLER.with(|cell| cell.get().map(|c| c.cancel_jump()));
+            CONTROLLER.with(|cell| cell.get().map(|c| c.give_up_jump()));
         });
+    }
+
+    /// El motor no avanzó a tiempo. Si era para empezar otra cosa, se la pone igual.
+    fn give_up_jump(&self) {
+        let start = self.starting.take();
+        self.cancel_jump();
+        if let Some(start) = start {
+            self.start_now(start);
+        }
     }
 
     /// Corta un salto a medio camino y muestra el tema en el que quedó.
     fn cancel_jump(&self) {
         self.jump_timer.stop();
+        self.awaited.set(0);
+        self.starting.take();
         if self.jump.replace(0) > 0 {
             self.engine.cmd("get_state");
         }
@@ -1600,6 +1757,13 @@ impl Controller {
         }
         self.jump.set(0);
         self.jump_timer.stop();
+        let start = self.starting.take();
+        if let Some(start) = start {
+            self.start_now(start);
+            // El tema en el que quedó también es de paso: el próximo cambio es el definitivo.
+            self.wait_jump(1);
+            return true;
+        }
         if !self.player.borrow().playing {
             self.engine.cmd("play");
         }
@@ -1780,7 +1944,7 @@ impl Controller {
                 self.player.borrow_mut().position = position;
                 self.on_position();
             }
-            Event::Queue(upcoming) => self.queue.set(upcoming.into_iter().map(queue_item).collect()),
+            Event::Queue(upcoming) => self.on_queue(upcoming),
             Event::Expires(days) => {
                 self.app(|_, app| app.set_engine_days(days as i32));
                 if days <= 7 {
@@ -1824,6 +1988,10 @@ impl Controller {
 
     fn set_track(&self, item: &Entity) {
         let moved = self.engine_uri.replace(item.uri.clone()) != item.uri;
+        if moved {
+            self.track_since.set(Instant::now());
+            self.upcoming.borrow_mut().track_changed();
+        }
         // Los temas de paso no se muestran ni gastan consultas.
         if self.advance_jump(moved) {
             return;
@@ -1921,7 +2089,12 @@ impl Controller {
         if playing {
             // Un repintado por segundo alcanza para el tiempo y la barra.
             self.ticker.start(TimerMode::Repeated, Duration::from_secs(1), || {
-                CONTROLLER.with(|cell| cell.get().map(|c| c.tick()));
+                CONTROLLER.with(|cell| {
+                    if let Some(c) = cell.get() {
+                        c.tick();
+                        c.feed_queue();
+                    }
+                });
             });
         } else {
             self.ticker.stop();
@@ -1975,7 +2148,7 @@ fn queue_item(entry: QueueEntry) -> Item {
     }
 }
 
-fn track_item(uri: String, title: String) -> Item {
+pub fn track_item(uri: String, title: String) -> Item {
     Item {
         kind: Kind::Track,
         uri,

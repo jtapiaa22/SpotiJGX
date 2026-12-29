@@ -70,6 +70,8 @@ fn playing(ui: &MainWindow) {
     app.set_header_playable(true);
     app.set_rows(rows("track", 60));
     app.set_queue(rows("track", 12));
+    app.set_own_start(1);
+    app.set_own_count(4);
     app.set_track_uri("spotify:track:2".into());
     app.set_track_title("Neón".into());
     app.set_track_artist("Artista de prueba, Otra Voz".into());

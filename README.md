@@ -27,9 +27,9 @@ Al cerrarla, la música sigue y la app queda junto al reloj. Para terminarla: cl
 ## Uso
 
 - **Ir al artista o al álbum:** desde el menú de cada tema (clic derecho o los tres puntos), o tocando el título y los artistas en el reproductor grande.
-- **Cola:** un clic en un tema salta hasta él. El motor solo sabe pasar al siguiente, así que avanza de a uno; no permite quitar ni reordenar.
+- **Cola:** un clic en un tema salta hasta él. Los que agregaste se quitan con la cruz, o todos juntos con **Vaciar**. Al poner otra lista u otro tema, la cola se descarta. El motor no permite sacar temas, así que la app los guarda y le entrega uno solo, unos segundos antes de que termine el que suena: ese ya no se puede quitar.
 - **Filtrar y ordenar:** arriba de cada lista. Primero termina de cargarla, así abarca todo. Tocar de nuevo el mismo orden lo invierte. Es solo para verla: no cambia nada en Spotify. Una lista ordenada se reproduce en ese orden, hasta 100 temas.
-- **Seleccionar varios temas:** Ctrl + clic suma o saca uno, Mayús + clic suma todo el tramo y Ctrl + A lo que esté cargado. También desde **Seleccionar** en el menú de cada tema. Abajo aparecen las acciones: ponerlos en la cola (hasta 100 por vez), agregarlos a una playlist sin duplicarlos o quitarlos de la que está abierta, con opción de deshacer. La selección se mantiene al filtrar y ordenar.
+- **Seleccionar varios temas:** Ctrl + clic suma o saca uno, Mayús + clic suma todo el tramo y Ctrl + A lo que esté cargado. También desde **Seleccionar** en el menú de cada tema. Abajo aparecen las acciones: ponerlos en la cola, agregarlos a una playlist sin duplicarlos o quitarlos de la que está abierta, con opción de deshacer. La selección se mantiene al filtrar y ordenar.
 - **Mini reproductor:** con el botón de la cápsula o Ctrl + M. Queda siempre visible, se mueve arrastrándolo, recuerda su lugar y puede mostrar la letra. Es la misma ventana achicada, para no gastar más memoria. Si lo cerrás, desde el ícono junto al reloj se abre la ventana grande.
 - **Crear playlists:** con el **+** de la barra lateral, o desde **Agregar a una playlist**. Se crean privadas.
 - **Salida de audio:** en **Ajustes > Audio**. Si la elegida no está conectada al iniciar el motor, se usa la predeterminada de Windows.
@@ -76,6 +76,7 @@ Prueba, compila, arma `dist/SpotyJGX-Setup.exe` y lo publica usando la variable 
 | `src/controller.rs` | Une la interfaz con el motor y la API |
 | `src/audio.rs` | Salidas de audio conectadas |
 | `src/images.rs`, `src/rows.rs` | Carátulas y listas, cargadas según lo visible |
+| `src/queue.rs` | Cola propia, que le pasa los temas al motor de a uno |
 | `src/lyrics.rs` | Búsqueda y tiempos de las letras |
 | `src/shell.rs` | Ícono junto al reloj, teclas multimedia y panel de Windows |
 | `src/update.rs` | Actualizaciones de la app y del motor |
